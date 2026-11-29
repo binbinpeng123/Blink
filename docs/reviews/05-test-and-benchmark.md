@@ -55,6 +55,7 @@
 | `FuzzParsePostPolicy` | 成功时过期时刻非零、每条条件 `op ∈ {eq, starts-with, content-length-range}`，字段名已去 `$`/空白并小写，`content-length-range` 满足 `0 ≤ min ≤ max`；重复解析结果相等 |
 | `FuzzValidateBucketName` | 与**独立重写**的 AWS 规则做差分对照；失败必须是 `ErrInvalidBucketName`；确定性 |
 | `FuzzParsePartFileName` | 编号落在 `1..10000`；重写为规范文件名后解析一致 |
+| `FuzzDecodeBucketMeta` | **盘上桶元数据（bucket.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时 `name` 与目录名一致、`created_at` 非零；未知字段继续接受（JSON 向后兼容）；序列化往返后仍被接受 |
 | `FuzzDecodeObjectMeta` | **盘上 meta.json 同样不可信**：失败必须是 `ErrCorrupt`；成功时块表/分片总长用 `math/big` 独立复算且等于 `size`、块偏移连续、墓碑不带内容、内联内容长度一致；序列化往返后仍被接受 |
 | `FuzzDecodePartState` | **盘上分片状态（part.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时版本/编号/`size`/ETag/`deduped` 合法，块表总长与偏移用 `math/big` 独立复算且等于 `size`；序列化往返后仍被接受 |
 | `FuzzDecodeUploadState` | **盘上会话状态（upload.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时版本、目录名与 `upload_id` 一致、bucket/key 合法、`node_id` 非空、`initiated` 非零、checksum 算法与类型组合合法；序列化往返后仍被接受 |
@@ -71,7 +72,7 @@ scripts/fuzz.sh 20 FuzzParseRange FuzzParseChunkHeader
 会自动把输入写入 `testdata/fuzz/<目标>/<哈希>`，此后 `go test` 会把它当回归用例执行。
 
 **实测（2026-11-25，Apple M4 / macOS 24.6.0 / Go 1.27.2，`scripts/fuzz.sh 10`，
-10 个 worker）**：当时登记的 19 个目标全部 PASS（现登记 23 个），合计约 **1 259 万次执行**；执行次数最高的为
+10 个 worker）**：当时登记的 19 个目标全部 PASS（现登记 24 个），合计约 **1 259 万次执行**；执行次数最高的为
 `FuzzParseChunkHeader`（139 万）、`FuzzParsePartFileName`（130 万）、`FuzzParseAuthorization`（130 万）。
 
 - 唯一被证伪的断言：`FuzzParseCopySource` 在 20 s 运行时约 2.5 s 找到 `%2F/0`
@@ -91,6 +92,12 @@ scripts/fuzz.sh 20 FuzzParseRange FuzzParseChunkHeader
   那个巨大输入（20 s 里有 9 s 是 `0 execs/sec`），种子已移出 fuzz 语料，超限行为改由
   确定性的 `TestBucketCORSValidationBodyLimit` 覆盖（同时验证"超限请求不破坏已有配置"）。
 
+- `FuzzDecodeBucketMeta` 30 s 运行 525 万次执行、约 17.5 万次/秒，无失败（首轮通过，
+  属加固既有防线而非发现新缺陷）。种子覆盖合法元数据、带偏移与纳秒的时间、未知字段的
+  向后兼容，以及名字与目录不符/缺失、`created_at` 零值/缺失、`null`/`[]`/空文档。
+  切片 57 之前只校验 JSON 合法性；端到端行为由 `TestCorruptBucketMetaRejectedAtEntry`
+  固定：`loadBucketMeta`/`BucketCreatedAt`/`PutObject`/`CreateBucket` 全部 `ErrCorrupt`，
+  `ListBuckets` 跳过坏桶，重启后 `healBucketMetas` 用目录名与启动时钟重建，桶内对象仍可读。
 - `FuzzDecodeObjectMeta` 30 s 运行 479 万次执行、约 16.8 万次/秒，无失败。种子覆盖合法副本、
   墓碑、块表截断/空洞、块总长 `int64` 溢出伪造（4 个 2^62 的块绕回 `size=0`）、超出 `int64`
   的 `size`、内联与 EC 布局、`null`/`[]`/空文档。溢出伪造在切片 54 之前能通过

@@ -125,12 +125,34 @@ func (s *Store) loadBucketMeta(bucket string) (*bucketMeta, error) {
 	if err != nil {
 		return nil, fsErr("读取桶元数据", bucket, err)
 	}
+	m, err := decodeBucketMeta(data, bucket)
+	if err != nil {
+		return nil, err
+	}
+	s.cacheBucketMeta(bucket, m)
+	return m, nil
+}
+
+// decodeBucketMeta 解析并校验 bucket.json。
+//
+// 桶元数据同样是盘上不可信输入：name 与目录名不一致通常意味着文件被拷贝或
+// 目录被改名，created_at 零值会让 ListBuckets 输出 0001-01-01。两者都不影响
+// 对象数据，却会让桶的身份与时间线失去意义，统一报 ErrCorrupt。启动时
+// healBucketMetas 会据此重建最小元数据（见该函数的注释）。
+func decodeBucketMeta(data []byte, bucket string) (*bucketMeta, error) {
 	var m bucketMeta
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("%w: 桶 %s 的 %s 不是合法 JSON: %v",
 			ErrCorrupt, bucket, bucketMetaFileName, err)
 	}
-	s.cacheBucketMeta(bucket, &m)
+	if m.Name != bucket {
+		return nil, fmt.Errorf("%w: 桶 %s 的 %s 记录的名字为 %q",
+			ErrCorrupt, bucket, bucketMetaFileName, m.Name)
+	}
+	if m.CreatedAt.IsZero() {
+		return nil, fmt.Errorf("%w: 桶 %s 的 %s 缺少 created_at",
+			ErrCorrupt, bucket, bucketMetaFileName)
+	}
 	return &m, nil
 }
 

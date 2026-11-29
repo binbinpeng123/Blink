@@ -180,6 +180,8 @@
 
 **会话状态校验**：`UploadState`（`multipart/<id>/upload.json`）是 Complete 搬进对象元数据的源头，同样不可信。`loadUploadState` 与集群入站共用 `decodeUploadState`（JSON 解码 + 目录名与 `upload_id` 比对 + `validateUploadState`）：版本号、`upload_id` 格式、bucket/key 合法、`node_id` 非空、`initiated` 非零、checksum 算法已知且与类型组合合法（`FULL_OBJECT` 仅限支持该模式的算法）。不通过即 `ErrCorrupt`，`UploadPart`/`ListParts`/`Complete`/`Abort` 全部在源头失败；`ListMultipartUploads` 与 GC 跳过坏会话（前者不让一个坏文件吞掉整页，后者保留现场）。关键一条是 `initiated`：缺字段的零值时间会被启动清理当成"早该过期"直接删除，分片块随之成为孤儿——报损坏保留现场，比静默清除更接近可恢复。用户元数据 2 KB 上限仍由 HTTP 层在创建/复制入口执行，读路径不重复（它只影响响应回显，不影响块表与合并正确性）。
 
+**桶元数据校验**：`bucketMeta`（`<bucket>/bucket.json`）字段少，但它是"这个目录是不是桶"的唯一凭证。`loadBucketMeta` 走纯函数 `decodeBucketMeta`（JSON 解码 + `name` 与目录名一致 + `created_at` 非零）：名字不符通常意味着文件被拷贝或目录被改名，零值时间会让 `ListBuckets` 输出 `0001-01-01`。不通过即 `ErrCorrupt`，`BucketCreatedAt`、对象写入等所有桶入口 fail-closed；`CreateBucket` 不会把坏元数据当"不存在"静默覆盖。与 `meta.json` 不同，启动自愈会重建结构不自洽的 `bucket.json`（崩溃恢复第 4 步），丢弃原始创建时间而保住桶内对象。未知字段继续接受：`bucketMeta` 以 JSON 向后兼容演进，旧版本不能因新字段把桶判成损坏。运行期坏元数据的桶在 `ListBuckets` 中被跳过，GC 仍按桶目录枚举（见 GC 一节）。
+
 ## 崩溃恢复
 
 启动流程设计目标是**与已存对象数量弱相关**，不做全量数据扫描：
@@ -187,7 +189,7 @@
 1. 读取并校验 `blink-meta.json`；若格式版本高于本二进制支持的版本，**拒绝启动**并给出明确错误（防止旧版本损坏新数据）。
 2. 清空 `tmp/` —— 当前写入路径不落这个目录，清空只为回收历史版本残留。真正在用的临时文件与目标同目录（`*.tmp-<随机>`），由 GC 按后缀与年龄清扫。
 3. 清扫未完成的分片上传（超过保留期的 `multipart/` 状态）。
-4. 桶目录自愈：`bucket.json` 缺失或损坏时按最小元数据重建，而非让整个桶不可用。实现为 `Store.healBucketMetas`（`internal/store/store.go`）：只扫描 `buckets/` 下的合法桶名目录，不遍历对象；只重建"文件缺失/JSON 读不懂"两种状态，权限或 IO 错误直接让启动失败，避免用空元数据静默覆盖；重建的 `CreatedAt` 取启动时钟。
+4. 桶目录自愈：`bucket.json` 缺失或损坏时按最小元数据重建，而非让整个桶不可用。实现为 `Store.healBucketMetas`（`internal/store/store.go`）：只扫描 `buckets/` 下的合法桶名目录，不遍历对象；只重建"文件缺失、JSON 读不懂、结构不自洽（`decodeBucketMeta` 判定）"三种状态，权限或 IO 错误直接让启动失败，避免用空元数据静默覆盖；重建的 `CreatedAt` 取启动时钟。
 5. 启动后台 GC 与完整性巡检（scrub）。**巡检首轮不在启动时触发**，而是在第一个周期之后开始：边端 Pod 滚动重启频繁，启动即全盘扫描会把每次重启后的前台读延迟打满。
 
 **明确不做**：启动时不遍历 `cas/` 做完整性全盘校验（代价与对象数量成正比，违背"与规模弱相关"目标）。损坏在读取或 scrub 时才发现并上报。

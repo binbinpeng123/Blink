@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -167,5 +168,82 @@ func TestSweepGarbageProtectsObjectsUnderCorruptBucketMeta(t *testing.T) {
 	}
 	if stats.ReclaimedBlocks != 1 {
 		t.Errorf("回收块数 = %d，期望 1", stats.ReclaimedBlocks)
+	}
+}
+
+// TestCorruptBucketMetaRejectedAtEntry 验证"JSON 合法但结构不自洽"的
+// bucket.json 在运行期被所有桶入口拒绝，而不是被当成正常桶使用。
+//
+// 与损坏的 meta.json 不同，桶元数据的坏法有边界：启动时 healBucketMetas
+// 会重建它，运行期则 fail-closed，直到运维修复或重启。
+func TestCorruptBucketMetaRejectedAtEntry(t *testing.T) {
+	const bucket = "bkt"
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"名字与目录不符", `{"name":"other","created_at":"2026-11-25T10:00:00Z"}`},
+		{"名字缺失", `{"created_at":"2026-11-25T10:00:00Z"}`},
+		{"创建时间为零", `{"name":"bkt","created_at":"0001-01-01T00:00:00Z"}`},
+		{"创建时间缺失", `{"name":"bkt"}`},
+		{"不是 JSON", `{"name":`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "data")
+			fixed := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+			s := openAt(t, root, fixed)
+			if err := s.CreateBucket(bucket); err != nil {
+				t.Fatalf("CreateBucket 失败: %v", err)
+			}
+			payload := []byte("object survives bucket meta damage")
+			if _, err := s.PutObject(bucket, "obj", bytes.NewReader(payload), PutOptions{ExpectedSize: int64(len(payload))}); err != nil {
+				t.Fatalf("PutObject 失败: %v", err)
+			}
+
+			// 运行期改写：丢掉缓存，让下一次读取真正读盘。
+			s.dropBucketMeta(bucket)
+			if err := os.WriteFile(s.bucketMetaPath(bucket), []byte(tc.body), 0o640); err != nil {
+				t.Fatalf("写坏 bucket.json 失败: %v", err)
+			}
+
+			if _, err := s.loadBucketMeta(bucket); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("loadBucketMeta 错误 = %v，期望 ErrCorrupt", err)
+			}
+			if _, err := s.BucketCreatedAt(bucket); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("BucketCreatedAt 错误 = %v，期望 ErrCorrupt", err)
+			}
+			if _, err := s.PutObject(bucket, "obj2", bytes.NewReader([]byte("x")), PutOptions{ExpectedSize: 1}); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("PutObject 错误 = %v，期望 ErrCorrupt", err)
+			}
+			// CreateBucket 不能把坏元数据当"不存在"静默覆盖。
+			if err := s.CreateBucket(bucket); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("CreateBucket 错误 = %v，期望 ErrCorrupt", err)
+			}
+			names, err := s.ListBuckets()
+			if err != nil {
+				t.Fatalf("ListBuckets 失败: %v", err)
+			}
+			if len(names) != 0 {
+				t.Fatalf("坏元数据的桶不应出现在列举中，实际 = %v", names)
+			}
+
+			// 重启自愈：结构不自洽与 JSON 损坏走同一条恢复路径。
+			s = openAt(t, root, fixed)
+			names, err = s.ListBuckets()
+			if err != nil {
+				t.Fatalf("重启后 ListBuckets 失败: %v", err)
+			}
+			if len(names) != 1 || names[0] != bucket {
+				t.Fatalf("自愈后桶列表 = %v，期望 [%s]", names, bucket)
+			}
+			assertHealedBucketMeta(t, s, bucket, fixed)
+			if got := readObjectBytes(t, s, bucket, "obj"); !bytes.Equal(got, payload) {
+				t.Fatalf("对象内容 = %q，期望 %q", got, payload)
+			}
+			if _, err := s.PutObject(bucket, "obj2", bytes.NewReader([]byte("x")), PutOptions{ExpectedSize: 1}); err != nil {
+				t.Fatalf("自愈后 PutObject 失败: %v", err)
+			}
+		})
 	}
 }
