@@ -56,6 +56,7 @@
 | `FuzzValidateBucketName` | 与**独立重写**的 AWS 规则做差分对照；失败必须是 `ErrInvalidBucketName`；确定性 |
 | `FuzzParsePartFileName` | 编号落在 `1..10000`；重写为规范文件名后解析一致 |
 | `FuzzDecodeBucketMeta` | **盘上桶元数据（bucket.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时 `name` 与目录名一致、`created_at` 非零；未知字段继续接受（JSON 向后兼容）；序列化往返后仍被接受 |
+| `FuzzDecodeStoredCORSConfiguration` | **盘上 CORS 配置（cors.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时至少一条规则、每条规则 ≥1 `allowed_origins` 与 ≥1 `allowed_methods`；未知字段继续接受；序列化往返后仍被接受。不重复 s3api 的同名目标（后者覆盖 S3 契约：方法白名单、通配符、条数上限） |
 | `FuzzDecodeObjectMeta` | **盘上 meta.json 同样不可信**：失败必须是 `ErrCorrupt`；成功时块表/分片总长用 `math/big` 独立复算且等于 `size`、块偏移连续、墓碑不带内容、内联内容长度一致；序列化往返后仍被接受 |
 | `FuzzDecodePartState` | **盘上分片状态（part.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时版本/编号/`size`/ETag/`deduped` 合法，块表总长与偏移用 `math/big` 独立复算且等于 `size`；序列化往返后仍被接受 |
 | `FuzzDecodeUploadState` | **盘上会话状态（upload.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时版本、目录名与 `upload_id` 一致、bucket/key 合法、`node_id` 非空、`initiated` 非零、checksum 算法与类型组合合法；序列化往返后仍被接受 |
@@ -72,7 +73,7 @@ scripts/fuzz.sh 20 FuzzParseRange FuzzParseChunkHeader
 会自动把输入写入 `testdata/fuzz/<目标>/<哈希>`，此后 `go test` 会把它当回归用例执行。
 
 **实测（2026-11-25，Apple M4 / macOS 24.6.0 / Go 1.27.2，`scripts/fuzz.sh 10`，
-10 个 worker）**：当时登记的 19 个目标全部 PASS（现登记 24 个），合计约 **1 259 万次执行**；执行次数最高的为
+10 个 worker）**：当时登记的 19 个目标全部 PASS（现登记 25 个），合计约 **1 259 万次执行**；执行次数最高的为
 `FuzzParseChunkHeader`（139 万）、`FuzzParsePartFileName`（130 万）、`FuzzParseAuthorization`（130 万）。
 
 - 唯一被证伪的断言：`FuzzParseCopySource` 在 20 s 运行时约 2.5 s 找到 `%2F/0`
@@ -92,6 +93,13 @@ scripts/fuzz.sh 20 FuzzParseRange FuzzParseChunkHeader
   那个巨大输入（20 s 里有 9 s 是 `0 execs/sec`），种子已移出 fuzz 语料，超限行为改由
   确定性的 `TestBucketCORSValidationBodyLimit` 覆盖（同时验证"超限请求不破坏已有配置"）。
 
+- `FuzzDecodeStoredCORSConfiguration` 30 s 运行 532 万次执行、约 17.8 万次/秒，无失败（首轮通过，
+  属补齐盘上防线）。种子覆盖合法单/多规则、`max_age_seconds` 显式 0、未知字段的向后兼容，
+  以及 `{}`/空数组/`rules:null`/规则为 `null`/缺 `allowed_origins`/空 `allowed_origins`/缺
+  `allowed_methods`/空 `allowed_methods`/`rules` 类型错误/`null`/`[]`/空文档。切片 58 之前只校验
+  JSON 合法性，一份"存在却永不匹配"的配置会让 CORS 静默失效；端到端行为由
+  `TestCORSStructurallyCorruptFile`（坏文件 → `ErrCorrupt`，覆盖为合法内容后立即恢复）与
+  `TestCORSPutRejectsStructurallyInvalid`（写路径拒绝且不落盘）固定。
 - `FuzzDecodeBucketMeta` 30 s 运行 525 万次执行、约 17.5 万次/秒，无失败（首轮通过，
   属加固既有防线而非发现新缺陷）。种子覆盖合法元数据、带偏移与纳秒的时间、未知字段的
   向后兼容，以及名字与目录不符/缺失、`created_at` 零值/缺失、`null`/`[]`/空文档。

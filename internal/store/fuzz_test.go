@@ -14,13 +14,15 @@ import (
 )
 
 // 本文件是存储层"外部输入"解析的模糊测试基线。桶名来自 URL 路径，
-// 分片文件名来自数据目录，bucket.json、meta.json、分片状态与分片上传会话
-// 的内容在磁盘损坏或人为改动后同样不可信 —— 六者都必须做到"拒绝而不崩溃"。
+// 分片文件名来自数据目录，bucket.json、CORS 配置、meta.json、分片状态与
+// 分片上传会话的内容在磁盘损坏或人为改动后同样不可信 —— 七者都必须做到
+// "拒绝而不崩溃"。
 //
 // 有界 fuzz：
 //
 //	go test -run=^$ -fuzz=^FuzzValidateBucketName$ -fuzztime=20s ./internal/store
 //	go test -run=^$ -fuzz=^FuzzDecodeBucketMeta$ -fuzztime=20s ./internal/store
+//	go test -run=^$ -fuzz=^FuzzDecodeStoredCORSConfiguration$ -fuzztime=20s ./internal/store
 //	go test -run=^$ -fuzz=^FuzzDecodeObjectMeta$ -fuzztime=20s ./internal/store
 //	go test -run=^$ -fuzz=^FuzzDecodePartState$ -fuzztime=20s ./internal/store
 //	go test -run=^$ -fuzz=^FuzzParsePartFileName$ -fuzztime=20s ./internal/store
@@ -573,6 +575,64 @@ func FuzzDecodeBucketMeta(f *testing.F) {
 		}
 		if again.Name != m.Name || !again.CreatedAt.Equal(m.CreatedAt) {
 			t.Fatalf("往返后字段变化：%+v → %+v", m, again)
+		}
+	})
+}
+
+// FuzzDecodeStoredCORSConfiguration 把任意字节当作 <bucket>/cors.json 喂给解析入口。
+//
+// 协议层（s3api）已经执行 S3 契约校验；这里守的是存储层的底线：盘上文件
+// 可能被外部进程改写或由旧版本写入，JSON 不可解析、空配置、规则缺
+// origin/method 都必须在读取时拒绝，而不是返回一份"存在却永不匹配"的配置
+// 让 CORS 静默失效。未知字段必须继续接受，保证配置格式可向后演进。
+func FuzzDecodeStoredCORSConfiguration(f *testing.F) {
+	const bucket = "fuzz-bucket"
+	for _, seed := range []string{
+		`{"rules":[{"allowed_origins":["*"],"allowed_methods":["GET"]}]}`,
+		// 完整字段与可选的 max_age_seconds。
+		`{"rules":[{"id":"r1","allowed_origins":["https://a.example","http://localhost:5173"],"allowed_methods":["GET","PUT"],"allowed_headers":["*"],"expose_headers":["ETag"],"max_age_seconds":3600}]}`,
+		`{"rules":[{"allowed_origins":["*"],"allowed_methods":["GET"],"max_age_seconds":0}]}`,
+		// 将来新增字段必须向后兼容。
+		`{"rules":[{"allowed_origins":["*"],"allowed_methods":["GET"],"future_field":true}],"version":2}`,
+		// 结构不自洽或不可解析。
+		`{}`,
+		`{"rules":[]}`,
+		`{"rules":null}`,
+		`{"rules":[null]}`,
+		`{"rules":[{"allowed_methods":["GET"]}]}`,
+		`{"rules":[{"allowed_origins":[],"allowed_methods":["GET"]}]}`,
+		`{"rules":[{"allowed_origins":["*"],"allowed_methods":[]}]}`,
+		`{"rules":"not-an-array"}`,
+		`null`,
+		`[]`,
+		``,
+	} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, data string) {
+		cfg, err := decodeCORSConfiguration([]byte(data), bucket)
+		if err != nil {
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("解析失败必须归类为 ErrCorrupt：err=%v", err)
+			}
+			return
+		}
+		if len(cfg.Rules) == 0 {
+			t.Fatalf("解析成功但没有规则（输入 %q）", data)
+		}
+		for i, r := range cfg.Rules {
+			if len(r.AllowedOrigins) == 0 || len(r.AllowedMethods) == 0 {
+				t.Fatalf("解析成功但第 %d 条规则缺 origin/method：%+v（输入 %q）", i+1, r, data)
+			}
+		}
+		// 合法配置序列化后必须仍能被接受，否则"写进去的读不回来"。
+		again, err := decodeCORSConfiguration(mustJSON(cfg), bucket)
+		if err != nil {
+			t.Fatalf("合法 CORS 配置重新序列化后被拒绝：%v", err)
+		}
+		if len(again.Rules) != len(cfg.Rules) {
+			t.Fatalf("往返后规则数变化：%d → %d", len(cfg.Rules), len(again.Rules))
 		}
 	})
 }

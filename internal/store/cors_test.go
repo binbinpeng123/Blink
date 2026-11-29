@@ -156,3 +156,76 @@ func TestCORSCorruptFile(t *testing.T) {
 		t.Errorf("损坏的配置应返回 ErrCorrupt，实际 %v", err)
 	}
 }
+
+// TestCORSStructurallyCorruptFile 覆盖"JSON 合法但结构不自洽"的盘上状态。
+//
+// 这些配置都能成功解码，却永远匹配不上任何请求：若当成正常配置返回，
+// CORS 会静默失效，用户看到的是 200 + 没有跨域头。必须报 ErrCorrupt。
+func TestCORSStructurallyCorruptFile(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"没有 rules 字段", `{}`},
+		{"rules 为空数组", `{"rules":[]}`},
+		{"rules 为 null", `{"rules":null}`},
+		{"规则为 null", `{"rules":[null]}`},
+		{"缺 allowed_origins", `{"rules":[{"allowed_methods":["GET"]}]}`},
+		{"allowed_origins 为空", `{"rules":[{"allowed_origins":[],"allowed_methods":["GET"]}]}`},
+		{"缺 allowed_methods", `{"rules":[{"allowed_origins":["*"]}]}`},
+		{"allowed_methods 为空", `{"rules":[{"allowed_origins":["*"],"allowed_methods":[]}]}`},
+		{"后续规则缺 origins", `{"rules":[{"allowed_origins":["*"],"allowed_methods":["GET"]},{"allowed_methods":["PUT"]}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			if err := s.CreateBucket("bkt"); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+			path := filepath.Join(s.bucketDir("bkt"), bucketCORSFileName)
+			if err := os.WriteFile(path, []byte(tc.body), 0o640); err != nil {
+				t.Fatalf("写配置: %v", err)
+			}
+			if _, err := s.GetBucketCORS("bkt"); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("结构不自洽应返回 ErrCorrupt，实际 %v", err)
+			}
+			// 坏配置不得进入缓存：覆盖成合法内容后应立即读到新值。
+			if err := os.WriteFile(path, mustJSON(sampleCORS()), 0o640); err != nil {
+				t.Fatalf("覆盖为合法配置: %v", err)
+			}
+			if _, err := s.GetBucketCORS("bkt"); err != nil {
+				t.Fatalf("修复后应可读取，实际 %v", err)
+			}
+		})
+	}
+}
+
+// TestCORSPutRejectsStructurallyInvalid 验证写路径同样拒绝结构不自洽的配置。
+//
+// 协议层（s3api）已经校验得更严，但 store 的直接调用方（管理工具、
+// 测试）不应能把一份"存在却无效"的配置写进盘。
+func TestCORSPutRejectsStructurallyInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *CORSConfiguration
+	}{
+		{"nil", nil},
+		{"没有规则", &CORSConfiguration{}},
+		{"规则缺 origins", &CORSConfiguration{Rules: []CORSRule{{AllowedMethods: []string{"GET"}}}}},
+		{"规则缺 methods", &CORSConfiguration{Rules: []CORSRule{{AllowedOrigins: []string{"*"}}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			if err := s.CreateBucket("bkt"); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+			if err := s.PutBucketCORS("bkt", tc.cfg); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("应返回 ErrInvalidRequest，实际 %v", err)
+			}
+			if _, err := s.GetBucketCORS("bkt"); !errors.Is(err, ErrNoSuchCORSConfiguration) {
+				t.Errorf("被拒绝的配置不应落盘，实际 %v", err)
+			}
+		})
+	}
+}
