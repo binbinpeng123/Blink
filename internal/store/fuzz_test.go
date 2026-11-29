@@ -14,12 +14,13 @@ import (
 )
 
 // 本文件是存储层"外部输入"解析的模糊测试基线。桶名来自 URL 路径，
-// 分片文件名来自数据目录，meta.json、分片状态与分片上传会话的内容在磁盘
-// 损坏或人为改动后同样不可信 —— 五者都必须做到"拒绝而不崩溃"。
+// 分片文件名来自数据目录，bucket.json、meta.json、分片状态与分片上传会话
+// 的内容在磁盘损坏或人为改动后同样不可信 —— 六者都必须做到"拒绝而不崩溃"。
 //
 // 有界 fuzz：
 //
 //	go test -run=^$ -fuzz=^FuzzValidateBucketName$ -fuzztime=20s ./internal/store
+//	go test -run=^$ -fuzz=^FuzzDecodeBucketMeta$ -fuzztime=20s ./internal/store
 //	go test -run=^$ -fuzz=^FuzzDecodeObjectMeta$ -fuzztime=20s ./internal/store
 //	go test -run=^$ -fuzz=^FuzzDecodePartState$ -fuzztime=20s ./internal/store
 //	go test -run=^$ -fuzz=^FuzzParsePartFileName$ -fuzztime=20s ./internal/store
@@ -520,4 +521,58 @@ func checkDecodedUploadState(st *UploadState, uploadID string) error {
 		return fmt.Errorf("未知 checksum 类型 %q", st.ChecksumType)
 	}
 	return nil
+}
+
+// FuzzDecodeBucketMeta 把任意字节当作 bucket.json 喂给解析入口。
+//
+// 桶元数据只有两个字段，但它是"这个目录是不是桶"的唯一凭证：name 与目录名
+// 不一致意味着文件被拷贝或目录被改名，created_at 零值会让 ListBuckets 把桶的
+// 创建时间显示成 0001-01-01。损坏报 ErrCorrupt，启动时由 healBucketMetas 重建；
+// 未知字段必须继续接受，否则以后加字段会让旧版本把所有桶判成损坏。
+func FuzzDecodeBucketMeta(f *testing.F) {
+	const bucket = "fuzz-bucket"
+	for _, seed := range []string{
+		`{"name":"fuzz-bucket","created_at":"2026-11-29T00:00:00Z"}`,
+		// 合法的时间等价写法：带偏移、带纳秒。
+		`{"name":"fuzz-bucket","created_at":"2026-11-29T08:00:00+08:00"}`,
+		`{"name":"fuzz-bucket","created_at":"2026-11-29T00:00:00.123456789Z"}`,
+		// 将来新增字段必须向后兼容（bucketMeta 的注释里承诺过）。
+		`{"name":"fuzz-bucket","created_at":"2026-11-29T00:00:00Z","versioning":"off"}`,
+		// 身份与时间线损坏。
+		`{"name":"other-bucket","created_at":"2026-11-29T00:00:00Z"}`,
+		`{"name":"","created_at":"2026-11-29T00:00:00Z"}`,
+		`{"name":"fuzz-bucket","created_at":"0001-01-01T00:00:00Z"}`,
+		`{"name":"fuzz-bucket"}`,
+		`{"created_at":"2026-11-29T00:00:00Z"}`,
+		`{}`,
+		`null`,
+		`[]`,
+		``,
+	} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, data string) {
+		m, err := decodeBucketMeta([]byte(data), bucket)
+		if err != nil {
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("解析失败必须归类为 ErrCorrupt：err=%v", err)
+			}
+			return
+		}
+		if m.Name != bucket {
+			t.Fatalf("解析成功但名字 %q 与目录名 %q 不符（输入 %q）", m.Name, bucket, data)
+		}
+		if m.CreatedAt.IsZero() {
+			t.Fatalf("解析成功但 created_at 为零值（输入 %q）", data)
+		}
+		// 合法元数据序列化后必须仍能被接受，否则"写进去的读不回来"。
+		again, err := decodeBucketMeta(mustJSON(m), bucket)
+		if err != nil {
+			t.Fatalf("合法桶元数据重新序列化后被拒绝：%v", err)
+		}
+		if again.Name != m.Name || !again.CreatedAt.Equal(m.CreatedAt) {
+			t.Fatalf("往返后字段变化：%+v → %+v", m, again)
+		}
+	})
 }
