@@ -401,6 +401,11 @@ func validateUploadState(st *UploadState) error {
 	if st.NodeID == "" {
 		return fmt.Errorf("%w: 会话 %s 缺少 node_id", ErrCorrupt, st.UploadID)
 	}
+	// 缺 initiated 的会话会被启动清理当成"早该过期"直接删掉，
+	// 分片数据随之变成孤儿。宁可报损坏保留现场，也不静默清除。
+	if st.Initiated.IsZero() {
+		return fmt.Errorf("%w: 会话 %s 缺少 initiated", ErrCorrupt, st.UploadID)
+	}
 	if st.ChecksumAlgorithm == "" {
 		if st.ChecksumType != "" {
 			return fmt.Errorf("%w: 会话 %s 声明了 checksum 类型 %q 但没有算法",
@@ -413,7 +418,15 @@ func validateUploadState(st *UploadState) error {
 			ErrInvalidChecksum, st.UploadID, st.ChecksumAlgorithm)
 	}
 	switch st.ChecksumType {
-	case ChecksumTypeFullObject, ChecksumTypeComposite:
+	case ChecksumTypeFullObject:
+		// 创建期 normalizeChecksumType 已拦下不支持 FULL_OBJECT 的算法，
+		// 落盘后仍出现这种组合只能是文件被改过。
+		if !checksum.SupportsFullObject(st.ChecksumAlgorithm) {
+			return fmt.Errorf("%w: 会话 %s 的 %s 不支持 %s",
+				ErrCorrupt, st.UploadID, st.ChecksumAlgorithm, ChecksumTypeFullObject)
+		}
+		return nil
+	case ChecksumTypeComposite:
 		return nil
 	default:
 		return fmt.Errorf("%w: 会话 %s 的 checksum 类型 %q 未知",
@@ -675,9 +688,34 @@ func (st *UploadState) Info() *MultipartUpload {
 	}
 }
 
+// decodeUploadState 解析并校验会话状态（upload.json）。
+//
+// 与 decodeObjectMeta / decodePartState 同一模式：纯函数，读路径与 fuzz 共用。
+// 过去读路径只做 JSON 解析与 upload_id 比对，篡改过的版本号、越界 bucket/key、
+// 未知 checksum 组合都能进入业务层 —— 例如 bucket 里的 `../` 会参与路径拼接，
+// 缺失 initiated 的会话会在下次启动时被当成过期数据静默删除。
+func decodeUploadState(data []byte, uploadID string) (*UploadState, error) {
+	var st UploadState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, fmt.Errorf("%w: 分片上传状态 %s 不是合法 JSON: %v", ErrCorrupt, uploadID, err)
+	}
+	// 状态里的 upload_id 必须与目录名一致：防止目录被改名后
+	// 不同会话互相覆盖。
+	if st.UploadID != uploadID {
+		return nil, fmt.Errorf("%w: 分片上传状态 %s 的 upload_id 为 %q",
+			ErrCorrupt, uploadID, st.UploadID)
+	}
+	if err := validateUploadState(&st); err != nil {
+		return nil, fmt.Errorf("%w: 分片上传状态 %s 不自洽: %v", ErrCorrupt, uploadID, err)
+	}
+	return &st, nil
+}
+
 // loadUploadState 读取会话状态；不存在时返回 ErrNoSuchUpload。
 //
 // 与对象元数据的取舍相同：解析失败报 ErrCorrupt，绝不回落成"不存在"。
+// 会话状态与对象元数据一样不可信，统一走 decodeUploadState ——
+// Complete 会把它里面的 key/元数据/校验和原子地搬进对象元数据。
 func (s *Store) loadUploadState(uploadID string) (*UploadState, error) {
 	if !validUploadID(uploadID) {
 		return nil, ErrNoSuchUpload
@@ -689,17 +727,7 @@ func (s *Store) loadUploadState(uploadID string) (*UploadState, error) {
 	if err != nil {
 		return nil, fsErr("读取分片上传状态", uploadID, err)
 	}
-	var st UploadState
-	if err := json.Unmarshal(data, &st); err != nil {
-		return nil, fmt.Errorf("%w: 分片上传状态 %s 损坏: %v", ErrCorrupt, uploadID, err)
-	}
-	// 状态里的 upload_id 必须与目录名一致：防止目录被改名后
-	// 不同会话互相覆盖。
-	if st.UploadID != uploadID {
-		return nil, fmt.Errorf("%w: 分片上传状态 %s 的 upload_id 为 %q",
-			ErrCorrupt, uploadID, st.UploadID)
-	}
-	return &st, nil
+	return decodeUploadState(data, uploadID)
 }
 
 // UploadPart 上传一个分片。

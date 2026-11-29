@@ -49,6 +49,7 @@ ALL=(
   internal/store:FuzzParsePartFileName
   internal/store:FuzzDecodeObjectMeta
   internal/store:FuzzDecodePartState
+  internal/store:FuzzDecodeUploadState
 )
 
 selected=()

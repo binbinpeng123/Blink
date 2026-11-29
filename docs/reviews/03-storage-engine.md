@@ -178,6 +178,8 @@
 
 **分片状态校验**：`PartState`（`multipart/<id>/parts/<n>.json`）与对象元数据同样不可信。`loadPartState` 与 GC 共用解析内核 `decodePartState`（JSON 解码 + `validatePartState`）：版本号、编号范围、`Size`、ETag 为 MD5 hex、块哈希合法且偏移从 0 连续、块总长等于 `Size` **且累加不溢出 `int64`**、`Deduped` 在块数范围内。溢出必须先于"相等"判定：4 个 2^62 的块能让总长绕回 0，偏移链与 `size=0` 按 int64 环绕后"恰好"自洽，伪造出指向 16 EiB 的分片状态（`FuzzDecodePartState` 用 `math/big` 独立复算来暴露这一类）。不通过即 `ErrCorrupt`，`ListParts` 与 `Complete` 都在源头失败。否则 `Complete` 会把自相矛盾的分片块表照单串接进对象元数据并返回 200，之后每次 GET 才由 `validateParts` 拒绝——错误被推迟到读路径。校验失败**不消耗会话**：状态文件修复后同一 uploadId 仍可完成。该函数同时服务集群入站（`PutPartState`）与 GC，三处口径一致。
 
+**会话状态校验**：`UploadState`（`multipart/<id>/upload.json`）是 Complete 搬进对象元数据的源头，同样不可信。`loadUploadState` 与集群入站共用 `decodeUploadState`（JSON 解码 + 目录名与 `upload_id` 比对 + `validateUploadState`）：版本号、`upload_id` 格式、bucket/key 合法、`node_id` 非空、`initiated` 非零、checksum 算法已知且与类型组合合法（`FULL_OBJECT` 仅限支持该模式的算法）。不通过即 `ErrCorrupt`，`UploadPart`/`ListParts`/`Complete`/`Abort` 全部在源头失败；`ListMultipartUploads` 与 GC 跳过坏会话（前者不让一个坏文件吞掉整页，后者保留现场）。关键一条是 `initiated`：缺字段的零值时间会被启动清理当成"早该过期"直接删除，分片块随之成为孤儿——报损坏保留现场，比静默清除更接近可恢复。用户元数据 2 KB 上限仍由 HTTP 层在创建/复制入口执行，读路径不重复（它只影响响应回显，不影响块表与合并正确性）。
+
 ## 崩溃恢复
 
 启动流程设计目标是**与已存对象数量弱相关**，不做全量数据扫描：

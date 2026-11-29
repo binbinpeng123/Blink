@@ -362,6 +362,100 @@ func TestCompleteMultipartRejectsCorruptPartState(t *testing.T) {
 	}
 }
 
+// TestCorruptUploadStateRejectedAtReadEntry 验证会话状态（upload.json）
+// 在读入口就做结构校验，而不是只比对 upload_id。
+//
+// 这些字段会被 Complete 原样搬进对象元数据；bucket/key 还会再次拼进路径。
+// 若只在创建期校验，磁盘上被改过的状态就能以"凭空 404 / 静默删除 /
+// 合并出错误校验和"的形式出现在业务层。拒绝必须是非破坏性的：
+// 修好文件后同一 uploadId 仍可继续上传并完成。
+func TestCorruptUploadStateRejectedAtReadEntry(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*UploadState)
+	}{
+		{"version", func(st *UploadState) { st.Version++ }},
+		{"upload-id-mismatch", func(st *UploadState) {
+			st.UploadID = "ffffffffffffffffffffffffffffffff"
+		}},
+		{"empty-bucket", func(st *UploadState) { st.Bucket = "" }},
+		{"illegal-bucket", func(st *UploadState) { st.Bucket = "Bad_Bucket" }},
+		{"empty-key", func(st *UploadState) { st.Key = "" }},
+		{"missing-node-id", func(st *UploadState) { st.NodeID = "" }},
+		{"zero-initiated", func(st *UploadState) { st.Initiated = time.Time{} }},
+		{"type-without-algorithm", func(st *UploadState) { st.ChecksumType = ChecksumTypeComposite }},
+		{"unknown-algorithm", func(st *UploadState) {
+			st.ChecksumAlgorithm = "XXH3"
+			st.ChecksumType = ChecksumTypeComposite
+		}},
+		{"full-object-unsupported", func(st *UploadState) {
+			st.ChecksumAlgorithm = checksum.AlgSHA256
+			st.ChecksumType = ChecksumTypeFullObject
+		}},
+		{"unknown-type", func(st *UploadState) {
+			st.ChecksumAlgorithm = checksum.AlgCRC32C
+			st.ChecksumType = "WEIRD"
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openMPUStore(t)
+			const key = "corrupt-upload-state.bin"
+			up := createUpload(t, s, key, "", "")
+			p1 := uploadPart(t, s, key, up.UploadID, 1, mpuBytes(minPartSize, 0x37), UploadPartOptions{})
+			path := s.multipartStatePath(up.UploadID)
+
+			base, err := s.loadUploadState(up.UploadID)
+			if err != nil {
+				t.Fatalf("读取会话状态失败: %v", err)
+			}
+			st := *base
+			tc.mutate(&st)
+			if err := s.fs.WriteFile(path, mustJSON(st), filePerm); err != nil {
+				t.Fatalf("写入会话状态失败: %v", err)
+			}
+
+			if _, err := s.loadUploadState(up.UploadID); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("loadUploadState 错误 = %v，期望 ErrCorrupt", err)
+			}
+			if _, err := s.ListParts("bkt", key, up.UploadID, ListPartsOptions{MaxParts: 10}); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("ListParts 错误 = %v，期望 ErrCorrupt", err)
+			}
+			if _, err := s.UploadPart("bkt", key, up.UploadID, 2, bytes.NewReader([]byte("x")),
+				UploadPartOptions{ExpectedSize: 1}); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("UploadPart 错误 = %v，期望 ErrCorrupt", err)
+			}
+			if _, err := s.CompleteMultipartUpload("bkt", key, up.UploadID,
+				[]CompletePart{{1, p1.ETag}}, CompleteOptions{}); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("Complete 错误 = %v，期望 ErrCorrupt", err)
+			}
+			if err := s.AbortMultipartUpload("bkt", key, up.UploadID); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("Abort 错误 = %v，期望 ErrCorrupt", err)
+			}
+			// 列举跳过坏会话而不是让整页失败：一个坏文件不应让其余上传消失。
+			uploads, err := s.allUploads("bkt")
+			if err != nil {
+				t.Errorf("allUploads 错误 = %v，期望跳过损坏会话", err)
+			}
+			for _, u := range uploads {
+				if u.UploadID == up.UploadID {
+					t.Errorf("损坏会话不应出现在列举结果中")
+				}
+			}
+
+			// 拒绝不消耗会话：恢复后同一 uploadId 仍可继续上传并完成。
+			if err := s.fs.WriteFile(path, mustJSON(base), filePerm); err != nil {
+				t.Fatalf("恢复会话状态失败: %v", err)
+			}
+			info := uploadPart(t, s, key, up.UploadID, 2, mpuBytes(50, 0x38), UploadPartOptions{})
+			if _, err := s.CompleteMultipartUpload("bkt", key, up.UploadID,
+				[]CompletePart{{1, p1.ETag}, {2, info.ETag}}, CompleteOptions{}); err != nil {
+				t.Fatalf("恢复状态后 Complete 失败: %v", err)
+			}
+		})
+	}
+}
+
 func TestMultipartCompositeChecksum(t *testing.T) {
 	s := openMPUStore(t)
 	// CRC32C 未声明类型：AWS 与 02 文档都默认 COMPOSITE。
