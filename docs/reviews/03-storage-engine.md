@@ -182,6 +182,8 @@
 
 **桶元数据校验**：`bucketMeta`（`<bucket>/bucket.json`）字段少，但它是"这个目录是不是桶"的唯一凭证。`loadBucketMeta` 走纯函数 `decodeBucketMeta`（JSON 解码 + `name` 与目录名一致 + `created_at` 非零）：名字不符通常意味着文件被拷贝或目录被改名，零值时间会让 `ListBuckets` 输出 `0001-01-01`。不通过即 `ErrCorrupt`，`BucketCreatedAt`、对象写入等所有桶入口 fail-closed；`CreateBucket` 不会把坏元数据当"不存在"静默覆盖。与 `meta.json` 不同，启动自愈会重建结构不自洽的 `bucket.json`（崩溃恢复第 4 步），丢弃原始创建时间而保住桶内对象。未知字段继续接受：`bucketMeta` 以 JSON 向后兼容演进，旧版本不能因新字段把桶判成损坏。运行期坏元数据的桶在 `ListBuckets` 中被跳过，GC 仍按桶目录枚举（见 GC 一节）。
 
+**CORS 配置校验**：`cors.json` 也要经过 `decodeCORSConfiguration`（JSON 解码 + `validateCORSShape`）。校验边界按"契约 vs 结构"划分：**S3 契约**（方法白名单、通配符数量、100 条上限、`MaxAgeSeconds` 非负）属于协议层 `internal/s3api`，存储层不重复——这些规则随协议前端演进，换个前端不该被存储层继承；**结构自洽**（至少一条规则、每条规则至少一个 `allowed_origins` 与一个 `allowed_methods`）由存储层兜底。后者不是形式主义：空配置或没有匹配维度的规则永远命中不了，读出来只会让浏览器预检持续 403，而 PUT/GET 仍然返回 200，故障完全静默。不通过即 `ErrCorrupt`，`GetBucketCORS` 及预检路径 fail-closed；`applyActualCORSHeaders` 对读错误选择**不给 CORS 头**而不是让业务请求失败（实际请求已经完成，浏览器自行拦截）。写路径 `PutBucketCORS` 用同一校验函数拒绝语义不自洽的入参（`ErrInvalidRequest`），保证"写进去的一定读得出来"。CORS 配置没有启动自愈：一个坏文件只影响跨域能力，不值得为它重建并丢弃用户配置，运维可通过 `DeleteBucketCORS` 或重新 PUT 修复。`cors.json` 的读取沿用 32 MiB 盘上文件上限（`maxMetaBytes`），不会因超大文件拖垮预检。
+
 ## 崩溃恢复
 
 启动流程设计目标是**与已存对象数量弱相关**，不做全量数据扫描：

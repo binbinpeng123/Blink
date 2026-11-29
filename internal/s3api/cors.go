@@ -406,8 +406,10 @@ func splitHeaderList(raw string) []string {
 
 // decodeCORSConfiguration 解析并校验 PutBucketCors 的请求体。
 //
-// 校验放在协议层而不是存储层：这些规则（100 条上限、方法白名单、
-// 单通配符）来自 S3 的接口契约，换个协议前端时不该被继承。
+// S3 契约校验放在协议层而不是存储层：这些规则（100 条上限、方法白名单、
+// 单通配符）来自 S3 的接口契约，换个协议前端时不该被继承。存储层只做
+// 结构自洽兜底（至少一条规则、每条规则有 origin 与 method），不重复这里；
+// 两层判据不同，因此不会出现同一规则在两处各改一半的漂移。
 func decodeCORSConfiguration(body io.Reader) (*store.CORSConfiguration, error) {
 	// 多读 1 字节用于判定超限：直接截断到 64 KiB 会把一个超大文档
 	// 当成合法文档的一部分接受，结果是"配置被静默截短"。
