@@ -57,6 +57,7 @@
 | `FuzzParsePartFileName` | 编号落在 `1..10000`；重写为规范文件名后解析一致 |
 | `FuzzDecodeObjectMeta` | **盘上 meta.json 同样不可信**：失败必须是 `ErrCorrupt`；成功时块表/分片总长用 `math/big` 独立复算且等于 `size`、块偏移连续、墓碑不带内容、内联内容长度一致；序列化往返后仍被接受 |
 | `FuzzDecodePartState` | **盘上分片状态（part.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时版本/编号/`size`/ETag/`deduped` 合法，块表总长与偏移用 `math/big` 独立复算且等于 `size`；序列化往返后仍被接受 |
+| `FuzzDecodeUploadState` | **盘上会话状态（upload.json）同样不可信**：失败必须是 `ErrCorrupt`；成功时版本、目录名与 `upload_id` 一致、bucket/key 合法、`node_id` 非空、`initiated` 非零、checksum 算法与类型组合合法；序列化往返后仍被接受 |
 
 运行方式：种子语料随 `go test ./...` 每次执行（毫秒级，充当回归）；有界随机探索用
 
@@ -100,6 +101,13 @@ scripts/fuzz.sh 20 FuzzParseRange FuzzParseChunkHeader
   在切片 55 之前能通过 `validatePartState`（独立于对象块表的实现，同样按 int64 环绕后自洽），
   现已显式拒绝，并由 `TestCompleteMultipartRejectsCorruptPartState/block-int64-overflow`
   固定"ListParts/Complete 拒绝且不提交对象、不消耗会话"的端到端行为。
+- `FuzzDecodeUploadState` 30 s 运行 515 万次执行、约 17.2 万次/秒，无失败。种子覆盖合法会话、
+  两种 checksum 组合、`user_meta`/`revision`，以及版本/`upload_id`/bucket/key/`node_id`/
+  `initiated` 逐项损坏、未知算法与自相矛盾的 checksum 组合、`null`/`[]`/空文档。切片 56 之前
+  读路径只比对 `upload_id`，上述损坏会一路进入业务层（`FuzzDecodeUploadState` 首轮即通过，
+  属于加固既有防线而非发现新缺陷）。端到端行为由
+  `TestCorruptUploadStateRejectedAtReadEntry` 固定：读取/列举/继续上传/Complete/Abort 全部
+  `ErrCorrupt`，列举跳过坏会话，恢复文件后同一 `uploadId` 仍可完成。
 
 ### HTTP handler 级 fuzz
 
