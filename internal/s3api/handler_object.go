@@ -158,28 +158,36 @@ type writeConditions struct {
 	ifMatchAny      bool
 }
 
-// parseConditionETag 解析 `*` 之外的单值 ETag：去掉可选的 `W/` 与引号。
+// parseConditionETag 解析 `*` 之外的单值 ETag：去掉可选的 `W/` 与引号，
+// 并返回它是否带弱标签前缀（If-Match 需要据此拒绝弱比较）。
 //
 // 逗号分隔的列表返回 400：静默取第一个会把"任一匹配"变成"只认第一个"，
 // 客户端无法察觉。
-func parseConditionETag(header, raw string) (string, *s3err.Error) {
+func parseConditionETag(header, raw string) (etag string, weak bool, e *s3err.Error) {
 	if strings.Contains(raw, ",") {
-		return "", s3err.New(s3err.CodeInvalidArgument).
+		return "", false, s3err.New(s3err.CodeInvalidArgument).
 			WithMessage("写请求的 " + header + " 只支持单个 ETag 或 `*`。")
 	}
-	etag := strings.TrimPrefix(raw, "W/")
-	etag = strings.Trim(strings.TrimSpace(etag), `"`)
+	weak = strings.HasPrefix(raw, "W/")
+	if weak {
+		raw = strings.TrimSpace(raw[len("W/"):])
+	}
+	etag = strings.Trim(strings.TrimSpace(raw), `"`)
 	if etag == "" {
-		return "", s3err.New(s3err.CodeInvalidArgument).
+		return "", false, s3err.New(s3err.CodeInvalidArgument).
 			WithMessage(header + " 的 ETag 不能为空。")
 	}
-	return etag, nil
+	return etag, weak, nil
 }
 
 // parseWriteConditions 解析写请求上的前置条件。
 //
 // If-None-Match 与 If-Match 都支持单个 ETag（可带 W/ 与引号）和 `*`；
 // 具体取值由存储层在 key 锁内比较。
+//
+// If-Match 带 W/ 时直接回 412：RFC 9110 §13.1.1 规定 If-Match 用强比较，
+// 弱标签永不匹配，而服务端下发的 ETag 恒为强标签。这种请求无论对象状态
+// 如何都不可能成立，不必进存储层。
 //
 // 这里不做"当前对象是否匹配"的判断：那必须在存储层的 key 锁内完成，
 // 否则检查与提交之间会插入别的写者。
@@ -190,10 +198,11 @@ func parseWriteConditions(r *http.Request) (writeConditions, *s3err.Error) {
 		if raw == "*" {
 			cond.ifNoneMatchAny = true
 		} else {
-			etag, err := parseConditionETag("If-None-Match", raw)
+			etag, _, err := parseConditionETag("If-None-Match", raw)
 			if err != nil {
 				return cond, err
 			}
+			// If-None-Match 是弱比较，W/ 前缀不影响匹配。
 			cond.ifNoneMatchETag = etag
 		}
 	}
@@ -206,9 +215,13 @@ func parseWriteConditions(r *http.Request) (writeConditions, *s3err.Error) {
 		cond.ifMatchAny = true
 		return cond, nil
 	}
-	etag, err := parseConditionETag("If-Match", raw)
+	etag, weak, err := parseConditionETag("If-Match", raw)
 	if err != nil {
 		return cond, err
+	}
+	if weak {
+		return cond, s3err.New(s3err.CodePreconditionFailed).
+			WithMessage("If-Match 使用强比较，弱标签（W/）永不匹配。")
 	}
 	cond.ifMatchETag = etag
 	return cond, nil

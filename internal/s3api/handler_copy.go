@@ -98,7 +98,8 @@ func checkCopySourceConditions(r *http.Request, info store.ObjectInfo) *s3err.Er
 	ifNoneMatch := strings.TrimSpace(r.Header.Get("x-amz-copy-source-if-none-match"))
 
 	if ifMatch != "" {
-		if !etagListMatches(ifMatch, info.ETag) {
+		// If-Match 走强比较（RFC 9110 §13.1.1）：源对象带 W/ 的标签永不匹配。
+		if !etagListStrongMatches(ifMatch, info.ETag) {
 			return s3err.New(s3err.CodePreconditionFailed)
 		}
 	} else if t, ok := parseHTTPTime(r.Header.Get("x-amz-copy-source-if-unmodified-since")); ok {

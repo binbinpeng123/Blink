@@ -206,6 +206,43 @@ func TestPutObjectIfMatch(t *testing.T) {
 	}
 }
 
+// TestPutObjectIfMatchRejectsWeakTag 固定 If-Match 的强比较语义。
+//
+// 客户端可能把缓存里的弱校验器（W/"..."）原样带回。若按值放行，
+// "仅当版本未变才写"就退化成了弱保证；RFC 9110 §13.1.1 要求弱标签
+// 永不匹配。If-None-Match 相反：弱比较下 W/ 前缀不影响匹配。
+func TestPutObjectIfMatchRejectsWeakTag(t *testing.T) {
+	h := objectTestServer(t)
+	first := putObject(t, h, "/bkt/weak-cas", "v1", nil)
+	if first.Code != http.StatusOK {
+		t.Fatalf("首次写入失败: %d (%s)", first.Code, first.Body.String())
+	}
+	etag := first.Header().Get("ETag")
+
+	rec := putObject(t, h, "/bkt/weak-cas", "v2", func(r *http.Request) {
+		r.Header.Set("If-Match", "W/"+etag)
+	})
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("弱标签 If-Match 状态码 = %d，期望 412 (%s)", rec.Code, rec.Body.String())
+	}
+	if got := decodeError(t, rec).Code; got != "PreconditionFailed" {
+		t.Errorf("错误码 = %q，期望 PreconditionFailed", got)
+	}
+	// 条件失败不能悄悄写入。
+	body := objectRequest(t, h, http.MethodGet, "/bkt/weak-cas", nil)
+	if got := body.Body.String(); got != "v1" {
+		t.Errorf("对象内容 = %q，期望保持 v1", got)
+	}
+
+	// If-None-Match 是弱比较：值相同（哪怕带 W/）即命中。
+	rec = putObject(t, h, "/bkt/weak-cas", "v3", func(r *http.Request) {
+		r.Header.Set("If-None-Match", "W/"+etag)
+	})
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("弱标签 If-None-Match 命中时状态码 = %d，期望 412 (%s)", rec.Code, rec.Body.String())
+	}
+}
+
 // TestPutObjectIfNoneMatchETag 验证 `If-None-Match: "etag"`：
 // 当前值等于给定 ETag 才 412；不等或对象不存在都放行。
 func TestPutObjectIfNoneMatchETag(t *testing.T) {

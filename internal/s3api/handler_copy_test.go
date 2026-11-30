@@ -207,8 +207,12 @@ func TestCopyObjectSourceConditions(t *testing.T) {
 	}{
 		{"If-Match 命中", "x-amz-copy-source-if-match", etag, http.StatusOK},
 		{"If-Match 未命中", "x-amz-copy-source-if-match", `"deadbeef"`, http.StatusPreconditionFailed},
+		// 源 If-Match 同样是强比较：同理 GetObject，弱标签永不匹配。
+		{"If-Match 弱标签不匹配", "x-amz-copy-source-if-match", "W/" + etag, http.StatusPreconditionFailed},
 		{"If-None-Match 命中", "x-amz-copy-source-if-none-match", etag, http.StatusPreconditionFailed},
 		{"If-None-Match 未命中", "x-amz-copy-source-if-none-match", `"deadbeef"`, http.StatusOK},
+		// 源 If-None-Match 是弱比较：W/ 前缀不影响匹配。
+		{"If-None-Match 弱标签命中", "x-amz-copy-source-if-none-match", "W/" + etag, http.StatusPreconditionFailed},
 		{"If-Unmodified-Since 之后修改过", "x-amz-copy-source-if-unmodified-since", past, http.StatusPreconditionFailed},
 		{"If-Unmodified-Since 之后未修改", "x-amz-copy-source-if-unmodified-since", future, http.StatusOK},
 		{"If-Modified-Since 之后修改过", "x-amz-copy-source-if-modified-since", past, http.StatusOK},

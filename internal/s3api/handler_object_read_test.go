@@ -327,9 +327,13 @@ func TestConditionalGet(t *testing.T) {
 		{"If-Match 命中", "If-Match", etag, http.StatusOK},
 		{"If-Match 未命中", "If-Match", `"` + strings.Repeat("0", 32) + `"`, http.StatusPreconditionFailed},
 		{"If-Match 星号", "If-Match", "*", http.StatusOK},
+		// RFC 9110 §13.1.1：If-Match 用强比较，弱标签即使值相同也永不匹配。
+		{"If-Match 弱标签不匹配", "If-Match", "W/" + etag, http.StatusPreconditionFailed},
 		{"If-None-Match 命中", "If-None-Match", etag, http.StatusNotModified},
 		{"If-None-Match 星号", "If-None-Match", "*", http.StatusNotModified},
 		{"If-None-Match 未命中", "If-None-Match", `"` + strings.Repeat("0", 32) + `"`, http.StatusOK},
+		// RFC 9110 §13.1.2：If-None-Match 用弱比较，W/ 前缀不影响匹配。
+		{"If-None-Match 弱标签命中", "If-None-Match", "W/" + etag, http.StatusNotModified},
 		{"If-Modified-Since 未修改", "If-Modified-Since", lastModified, http.StatusNotModified},
 		{"If-Modified-Since 已修改", "If-Modified-Since", older, http.StatusOK},
 		{"If-Unmodified-Since 已修改", "If-Unmodified-Since", older, http.StatusPreconditionFailed},
