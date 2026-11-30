@@ -164,6 +164,11 @@ func (s *Store) PutObject(bucket, key string, body io.Reader, opt PutOptions) (*
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
+	// 桶级读锁：整个写入期间与之并发的 DeleteBucket 必须等待。
+	// 否则删桶判空看不到尚未落盘的对象，RemoveAll 之后本函数把
+	// 对象目录重建出来，桶就变成了没有 bucket.json 的孤儿。
+	unlockBucket := s.bucketLocks.RLock(bucket)
+	defer unlockBucket()
 	// 先确认桶存在：否则"桶没建"会由下面的 loadObjectMeta 报成 ErrNoSuchKey，
 	// 客户端拿到 NoSuchKey 而不是 NoSuchBucket —— 两者对排障的意义完全不同。
 	if _, err := s.loadBucketMeta(bucket); err != nil {

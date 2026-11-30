@@ -183,6 +183,7 @@
 
 - `HEAD /{bucket}` 成功 `200` 空体并返回 `x-amz-bucket-region`；不存在 `404`（HEAD 无响应体）。
 - `DELETE /{bucket}`：空桶 `204`；非空 `409 BucketNotEmpty`。判定"非空"需同时检查对象目录与进行中的分片上传。
+- 判空与删除对并发写入是原子的（桶级写锁）：在途 PUT/COPY/MPU 要么先完成从而让删除得到 `BucketNotEmpty`，要么在删除完成后看到 `NoSuchBucket`；不存在"删除成功但对象被写回已删除桶"的结果。删除可能因此等待正在进行的上传结束。
 
 ### GetBucketLocation `GET /{bucket}?location`
 

@@ -37,6 +37,10 @@ type CORSConfiguration struct {
 // 整份替换而非合并：S3 的 PutBucketCors 语义就是"用请求体覆盖已有配置"，
 // 合并会让客户端无法删除某条规则。
 func (s *Store) PutBucketCORS(bucket string, cfg *CORSConfiguration) error {
+	// 桶级读锁：cors.json 写在桶目录里，删除桶必须等这次写入结束，
+	// 否则并入同一目录的配置会把已删除的桶目录重新建出来。
+	unlock := s.bucketLocks.RLock(bucket)
+	defer unlock()
 	// 桶名与存在性先于配置形状：桶名来自 URL 路径，非法名字不得进入
 	// 文件系统；桶不存在时"这份配置写去哪"才是首要问题。
 	if _, err := s.loadBucketMeta(bucket); err != nil {
