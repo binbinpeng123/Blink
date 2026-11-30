@@ -28,9 +28,52 @@ func (s *Server) handleHeadObject(w http.ResponseWriter, r *http.Request, bucket
 	s.serveObject(w, r, bucket, key, reqID)
 }
 
+// conditionalDeleteBackend 是存储后端可选实现的条件删除能力。
+//
+// 不放进 store.Backend：集群后端尚未实现条件删除（属于 08 范围），
+// 方法进接口就会强制它给出一个实现，而"未实现"在这里只能用显式 501
+// 表达，不能静默退化成无条件删除。
+type conditionalDeleteBackend interface {
+	DeleteObjectIf(bucket, key string, opt store.DeleteOptions) error
+}
+
+// unsupportedDeleteConditionHeaders 是 DELETE 无法兑现、必须显式拒绝的条件头。
+//
+// If-Match 之外的任何条件头都在此列：Ignore 掉它们等于把"仅当版本未变
+// 才删除"降级成无条件删除，客户端拿到的 204 与真实语义不符。
+// `x-amz-if-match-last-modified-time` / `x-amz-if-match-size` 只属于
+// directory bucket，本版本不支持。
+var unsupportedDeleteConditionHeaders = []string{
+	"If-None-Match",
+	"If-Modified-Since",
+	"If-Unmodified-Since",
+	"x-amz-if-match-last-modified-time",
+	"x-amz-if-match-size",
+}
+
 // handleDeleteObject 处理 DELETE /{bucket}/{key}。
 func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket, key, reqID string) {
-	if err := s.store.DeleteObject(bucket, key); err != nil {
+	if rejectUnsupportedHeaders(w, r, reqID, "对象删除请求", unsupportedDeleteConditionHeaders) {
+		return
+	}
+	opt, condErr := parseDeleteConditions(r)
+	if condErr != nil {
+		condErr.Write(w, r, reqID)
+		return
+	}
+
+	var err error
+	if !opt.IsConditional() {
+		err = s.store.DeleteObject(bucket, key)
+	} else if cd, ok := s.store.(conditionalDeleteBackend); ok {
+		err = cd.DeleteObjectIf(bucket, key, opt)
+	} else {
+		s3err.New(s3err.CodeNotImplemented).
+			WithMessage("当前存储后端不支持条件删除（If-Match）。").
+			Write(w, r, reqID)
+		return
+	}
+	if err != nil {
 		s.writeStoreErr(w, r, reqID, err)
 		return
 	}
@@ -39,6 +82,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, buck
 	loggerFrom(r.Context(), s.logger).Debug("object_deleted",
 		slog.String("bucket", bucket),
 		slog.String("key", key),
+		slog.Bool("conditional", opt.IsConditional()),
 	)
 }
 

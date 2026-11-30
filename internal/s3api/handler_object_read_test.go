@@ -573,6 +573,77 @@ func TestDeleteObjectOverHTTP(t *testing.T) {
 	}
 }
 
+// TestDeleteObjectIfMatchOverHTTP 验证单对象 DELETE 上的 `If-Match`
+// （S3 2025-09 起的条件删除）：只有当前 ETag 强匹配才删。
+func TestDeleteObjectIfMatchOverHTTP(t *testing.T) {
+	h := objectTestServer(t)
+	put := putObject(t, h, "/bkt/cond-del", "guard", nil)
+	etag := put.Header().Get("ETag")
+
+	t.Run("ETag 不匹配", func(t *testing.T) {
+		rec := objectRequest(t, h, http.MethodDelete, "/bkt/cond-del", func(r *http.Request) {
+			r.Header.Set("If-Match", `"`+strings.Repeat("0", 32)+`"`)
+		})
+		if rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("状态码 = %d，期望 412 (%s)", rec.Code, rec.Body.String())
+		}
+		if got := decodeError(t, rec).Code; got != "PreconditionFailed" {
+			t.Errorf("错误码 = %q，期望 PreconditionFailed", got)
+		}
+		// 失败的预条件不得删除对象。
+		if rec := objectRequest(t, h, http.MethodGet, "/bkt/cond-del", nil); rec.Code != http.StatusOK {
+			t.Fatalf("412 后 GET 状态码 = %d，期望 200", rec.Code)
+		}
+	})
+
+	// RFC 9110 §13.1.1：If-Match 用强比较，弱标签即使值相同也永不匹配。
+	t.Run("弱标签", func(t *testing.T) {
+		rec := objectRequest(t, h, http.MethodDelete, "/bkt/cond-del", func(r *http.Request) {
+			r.Header.Set("If-Match", "W/"+etag)
+		})
+		if rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("状态码 = %d，期望 412", rec.Code)
+		}
+	})
+
+	t.Run("ETag 匹配", func(t *testing.T) {
+		rec := objectRequest(t, h, http.MethodDelete, "/bkt/cond-del", func(r *http.Request) {
+			r.Header.Set("If-Match", etag)
+		})
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("状态码 = %d，期望 204 (%s)", rec.Code, rec.Body.String())
+		}
+		if rec := objectRequest(t, h, http.MethodGet, "/bkt/cond-del", nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("删除后 GET 状态码 = %d，期望 404", rec.Code)
+		}
+	})
+
+	// 对象已不存在：If-Match（含 `*`）一律 412，而不是幂等 204。
+	t.Run("对象不存在", func(t *testing.T) {
+		rec := objectRequest(t, h, http.MethodDelete, "/bkt/cond-del", func(r *http.Request) {
+			r.Header.Set("If-Match", "*")
+		})
+		if rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("状态码 = %d，期望 412", rec.Code)
+		}
+	})
+
+	// DELETE 上其余条件头无法兑现，必须显式 501，不能降级为无条件删除。
+	t.Run("不支持的条件头", func(t *testing.T) {
+		for _, name := range []string{"If-None-Match", "x-amz-if-match-last-modified-time", "x-amz-if-match-size"} {
+			rec := objectRequest(t, h, http.MethodDelete, "/bkt/cond-del", func(r *http.Request) {
+				r.Header.Set(name, "*")
+			})
+			if rec.Code != http.StatusNotImplemented {
+				t.Fatalf("%s 状态码 = %d，期望 501 (%s)", name, rec.Code, rec.Body.String())
+			}
+			if got := decodeError(t, rec).Code; got != "NotImplemented" {
+				t.Errorf("%s 错误码 = %q，期望 NotImplemented", name, got)
+			}
+		}
+	})
+}
+
 // 对象级 GET 上的 multipart 子资源仍要明确 501，不能被读路径吞掉。
 // TestGetObjectPartNumberOnPlainObject 覆盖非分片对象上的 partNumber 语义：
 // 整体即第一片，返回 200 完整对象；更大编号 416，且不伪造 Content-Range。

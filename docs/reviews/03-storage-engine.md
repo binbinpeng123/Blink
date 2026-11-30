@@ -209,11 +209,13 @@
 | 读与写并发 | 无锁；依赖 `rename` 原子性与 CAS 不可变性 |
 | 分片上传 | 各分片独立写入，`CompleteMultipartUpload` 时统一提交 |
 | 同一桶的并发建/删 | 桶级读写锁（`bucketLocks`）：建/删持写锁，同名并发建桶只有一个成功，其余返回 `ErrBucketExists` |
-| 桶删除与桶内写入 | 同一把桶级锁：`PutObject`/`CopyObject`/`CreateMultipartUpload`/`CompleteMultipartUpload`/`PutBucketCORS` 持读锁，`DeleteBucket` 的判空 + `RemoveAll` 在写锁内完成，二者不会交错 |
+| 桶删除与桶内写入 | 同一把桶级锁：`PutObject`/`CopyObject`/`CreateMultipartUpload`/`CompleteMultipartUpload`/`PutBucketCORS`/`DeleteObject` 持读锁，`DeleteBucket` 的判空 + `RemoveAll` 在写锁内完成，二者不会交错 |
 
 桶级锁必须同时覆盖"建删之间"和"删除与写入之间"。只串行化建删时，并发的同名建桶会各自读到"不存在"后都返回成功；建桶与删桶交错还可能让建桶返回成功而桶已被删除。只保护建删而不让写路径参与时，`DeleteBucket` 的判空与 `RemoveAll` 之间可以插入一次 `PutObject`：写路径从桶元数据缓存读到"桶存在"，随后把 `objects/` 目录与 `meta.json` 重新建出来，留下没有 `bucket.json` 的孤儿桶 —— 同名重建后旧对象会"复活"。因此写路径在**入口**取读锁，并一直持有到元数据落盘，`DeleteBucket` 的写锁保证在途写入要么先完成（桶非空、删除被拒），要么在删除后看到桶不存在而失败。
 
 锁顺序全包统一为：桶读锁 → 分片 `uploadId` 锁 → 对象 key 锁。删桶只取桶写锁，不参与后两者，因此不存在反向获取导致的死锁。`keyRWLocker` 与 `keyLocker` 一样按需创建、引用计数归零回收；读锁只被写路径持有，同一桶的多个 PUT 仍然并行。
+
+条件删除（`DeleteObjectIf`）也在**入口**取桶读锁：读取当前元数据、判定 `If-Match`、删除对象目录必须在同一个 key 锁临界区内完成，否则"判定看到旧版本 → 覆盖写提交 → 删除删掉新版本"的丢失更新窗口无法闭合。桶读锁同时关闭删桶与同名重建交错时的 ABA 窗口：旧删除不会删掉新桶里的同名对象。
 
 ## 垃圾回收
 

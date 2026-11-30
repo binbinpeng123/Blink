@@ -9,10 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/binbinpeng123/Blink/internal/authz"
 	"github.com/binbinpeng123/Blink/internal/s3err"
+	"github.com/binbinpeng123/Blink/internal/store"
 )
 
 // DeleteObjects 的硬性上限（与 S3 一致）。
@@ -31,6 +33,15 @@ const (
 	deleteWorkers = 8
 )
 
+// unsupportedDeleteRequestConditionHeaders 是 DeleteObjects 上无法兑现的
+// 请求级条件头：批量删除的条件只能逐项表达，头级条件无处安放。
+var unsupportedDeleteRequestConditionHeaders = []string{
+	"If-Match",
+	"If-None-Match",
+	"If-Modified-Since",
+	"If-Unmodified-Since",
+}
+
 type deleteObjectsRequest struct {
 	XMLName xml.Name              `xml:"Delete"`
 	Objects []deleteObjectRequest `xml:"Object"`
@@ -40,6 +51,10 @@ type deleteObjectsRequest struct {
 type deleteObjectRequest struct {
 	Key       string `xml:"Key"`
 	VersionID string `xml:"VersionId"`
+	// ETag 是条件批量删除的逐项前置条件（S3 2025-09 起支持）。
+	// 用指针区分"元素缺失"与"元素为空"：后者是写法错误，
+	// 不能当成无条件删除 —— 客户端以为带了条件，实际没有。
+	ETag *string `xml:"ETag"`
 }
 
 // deleteObjectsResult 是 `POST /{bucket}?delete` 的响应体。
@@ -70,6 +85,12 @@ type deleteError struct {
 // 决定是否重试。整体 4xx/5xx 只用于"这次请求本身不成立"
 // （XML 坏、key 太多、桶不存在）。
 func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, bucket, reqID string) {
+	// 批量删除的条件只支持逐项 <ETag>。请求级条件头无法对应到某一条
+	// key，静默忽略会让整个批量删除无条件下执行。
+	if rejectUnsupportedHeaders(w, r, reqID, "批量删除请求", unsupportedDeleteRequestConditionHeaders) {
+		return
+	}
+
 	// 多读 1 字节用于区分"恰好等于上限"与"超过上限"，
 	// 否则 1 MiB 整的合法请求会被误判。
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxDeleteBody+1))
@@ -131,6 +152,53 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, buc
 		}
 	}
 
+	// 逐项条件：解析失败作为该 key 的独立结果返回，不拒绝整个请求 ——
+	// 批量接口的部分成功语义同样适用于"条件写法错误"。
+	opts := make([]store.DeleteOptions, len(req.Objects))
+	itemErrs := make([]error, len(req.Objects))
+	needConditional := false
+	for i, o := range req.Objects {
+		if o.ETag == nil {
+			continue
+		}
+		raw := strings.TrimSpace(*o.ETag)
+		if raw == "" {
+			itemErrs[i] = s3err.New(s3err.CodeInvalidArgument).
+				WithMessage("Object 的 ETag 不能为空。")
+			continue
+		}
+		if raw == "*" {
+			opts[i].IfMatchAny = true
+			needConditional = true
+			continue
+		}
+		etag, weak, e := parseConditionETag("ETag", raw)
+		if e != nil {
+			itemErrs[i] = e
+			continue
+		}
+		if weak {
+			itemErrs[i] = s3err.New(s3err.CodePreconditionFailed).
+				WithMessage("ETag 使用强比较，弱标签（W/）永不匹配。")
+			continue
+		}
+		opts[i].IfMatchETag = etag
+		needConditional = true
+	}
+
+	// 后端能力在删除任何对象之前判定：部分条目已删、部分回 501 的混合
+	// 结果既难解释也无法安全重试。
+	var cd conditionalDeleteBackend
+	if needConditional {
+		var ok bool
+		if cd, ok = s.store.(conditionalDeleteBackend); !ok {
+			s3err.New(s3err.CodeNotImplemented).
+				WithMessage("当前存储后端不支持条件删除（Object 的 ETag）。").
+				Write(w, r, reqID)
+			return
+		}
+	}
+
 	// 桶不存在是整请求级错误，不能伪装成 1000 条逐项 NoSuchBucket：
 	// 后者会让客户端逐条重试，而重试永远不会成功。
 	exists, err := s.store.BucketExists(bucket)
@@ -160,7 +228,14 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, buc
 					errs[j] = errAccessDenied
 					continue
 				}
-				errs[j] = s.store.DeleteObject(bucket, key)
+				switch {
+				case itemErrs[j] != nil:
+					errs[j] = itemErrs[j]
+				case opts[j].IsConditional():
+					errs[j] = cd.DeleteObjectIf(bucket, key, opts[j])
+				default:
+					errs[j] = s.store.DeleteObject(bucket, key)
+				}
 			}
 		}()
 	}
