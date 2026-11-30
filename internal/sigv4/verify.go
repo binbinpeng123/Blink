@@ -244,8 +244,30 @@ func checkPresignExpiry(spec authSpec, opt Options, get func(string) (string, bo
 	return nil
 }
 
+// requireSignedHost 强制客户端把 host 纳入签名。
+//
+// AWS SigV4 要求 host 必须出现在 SignedHeaders 中：签名覆盖的内容之外，
+// host 是唯一标识"请求打到哪台机器"的字段，不签它，同一份签名就能被
+// 原样重放到任何解析到相同凭据的主机/边缘节点上。官方 SDK 与 aws-cli
+// 始终签 host，因此严格拒绝不影响合规客户端。
+//
+// 匹配保持字面严格：`Host`、`host ` 之类的变体在 CanonicalHeaders 里
+// 也取不到正确值（取值逻辑只认小写 "host"），最终仍会签名不匹配。
+func requireSignedHost(names []string) *s3err.Error {
+	for _, n := range names {
+		if n == "host" {
+			return nil
+		}
+	}
+	return s3err.New(s3err.CodeAuthorizationHeaderMalformed).
+		WithMessage("SignedHeaders 必须包含 host：否则签名不绑定目标主机，可被重放到其他节点。")
+}
+
 // finishVerify 是两种签名方式共用的后段：查凭据 → 校时间与区域 → 比对签名。
 func finishVerify(r *http.Request, opt Options, spec authSpec) (*Result, *s3err.Error) {
+	if serr := requireSignedHost(spec.signedHeaders); serr != nil {
+		return nil, serr
+	}
 	creds, found := opt.Provider.Lookup(spec.accessKeyID)
 	if !found {
 		return nil, s3err.New(s3err.CodeInvalidAccessKeyID)

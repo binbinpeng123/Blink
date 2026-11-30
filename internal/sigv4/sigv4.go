@@ -3,12 +3,13 @@
 // 设计目标是**无状态**：Verify 只依赖 *http.Request、凭据表与选项，
 // 不触碰存储层，因此可以直接用官方向量做单元测试。
 //
-// 协议规范不在此复述，但评审文档 02 列出的四个易错点在实现中逐条对应：
+// 协议规范不在此复述，但评审文档 02 列出的五个易错点在实现中逐条对应：
 //
 //  1. CanonicalURI 使用未解码的原始路径，且不做 path.Clean（见 canonical.go）
 //  2. CanonicalQueryString 自行解析原始查询串并按字节序排序（见 canonical.go）
 //  3. CanonicalHeaders 严格按客户端声明的 SignedHeaders 取（见 canonical.go）
 //  4. HashedPayload 取自 X-Amz-Content-SHA256，缺失即拒绝（见 verify.go）
+//  5. SignedHeaders 必须含 host，否则签名可跨主机重放（见 verify.go）
 package sigv4
 
 import (

@@ -392,3 +392,74 @@ func TestStaticProviderSkipsEmptyKey(t *testing.T) {
 		t.Error("有效凭据应可查")
 	}
 }
+
+// TestVerifyRequiresSignedHost 锁定 AWS SigV4 的硬性要求：host 必须参与签名。
+//
+// 不签 host 的请求，其签名不绑定目标主机，同一份 Authorization 可被原样
+// 重放到任何解析到相同凭据的主机/边缘节点。签名本身有效也必须拒绝，
+// 否则这项检查就退化成"签名对就行"。
+func TestVerifyRequiresSignedHost(t *testing.T) {
+	const amzDate = "20261023T120000Z"
+
+	build := func(signed []string) *http.Request {
+		r := mustRequest(t, http.MethodGet, "http://"+vecHost+"/b/k")
+		r.Header.Set(headerAmzDate, amzDate)
+		r.Header.Set(headerContentSHA256, vecEmptySHA256)
+		canonical := buildCanonical(r, signed, vecEmptySHA256, false)
+		key := signingKey(vecSK, "20261023", vecRegion, service)
+		sig := hexEncode(hmacSHA256(key, stringToSign(amzDate, vecScope, canonical.Hash())))
+		r.Header.Set(headerAuthorization, algorithm+" Credential="+vecAK+"/"+vecScope+
+			", SignedHeaders="+strings.Join(signed, ";")+", Signature="+sig)
+		return r
+	}
+
+	_, serr := Verify(build([]string{"x-amz-content-sha256", "x-amz-date"}), baseOptions(amzDate))
+	if serr == nil || serr.Code != "AuthorizationHeaderMalformed" {
+		t.Fatalf("缺少 host 的签名头应返回 AuthorizationHeaderMalformed，实际 %v", serr)
+	}
+	if !strings.Contains(serr.Message, "host") {
+		t.Errorf("错误消息应指出缺少 host: %s", serr.Message)
+	}
+
+	// 同一请求补上 host 后应通过：拒绝的是"缺 host"，不是别的。
+	if _, serr := Verify(build([]string{"host", "x-amz-content-sha256", "x-amz-date"}), baseOptions(amzDate)); serr != nil {
+		t.Fatalf("含 host 的请求应通过，实际 %s (%s)", serr.Code, serr.Message)
+	}
+}
+
+// TestVerifyPresignedRequiresSignedHost 覆盖 Presigned URL 路径。
+//
+// Presigned URL 的签名材料只含查询串与声明签名的头；当 X-Amz-SignedHeaders
+// 不含 host 时，签名同样不绑定主机，校验必须在比对签名之前拒绝。
+func TestVerifyPresignedRequiresSignedHost(t *testing.T) {
+	const amzDate = "20261023T120000Z"
+
+	build := func(signed []string) *http.Request {
+		r := mustRequest(t, http.MethodGet, "http://"+vecHost+"/b/k")
+		params := url.Values{
+			headerAmzAlgorithm:     {algorithm},
+			headerAmzCredential:    {vecAK + "/" + vecScope},
+			headerAmzDate:          {amzDate},
+			headerAmzExpires:       {"300"},
+			headerAmzSignedHeaders: {strings.Join(signed, ";")},
+		}
+		u := *r.URL
+		u.RawQuery = params.Encode()
+		r.URL = &u
+
+		canonical := buildCanonical(r, signed, unsignedPayload, true)
+		key := signingKey(vecSK, "20261023", vecRegion, service)
+		sig := hexEncode(hmacSHA256(key, stringToSign(amzDate, vecScope, canonical.Hash())))
+		u.RawQuery += "&" + headerAmzSignature + "=" + sig
+		return r
+	}
+
+	_, serr := Verify(build([]string{"x-amz-date"}), baseOptions(amzDate))
+	if serr == nil || serr.Code != "AuthorizationHeaderMalformed" {
+		t.Fatalf("缺少 host 的 Presigned URL 应返回 AuthorizationHeaderMalformed，实际 %v", serr)
+	}
+
+	if _, serr := Verify(build([]string{"host"}), baseOptions(amzDate)); serr != nil {
+		t.Fatalf("含 host 的 Presigned URL 应通过，实际 %s (%s)", serr.Code, serr.Message)
+	}
+}
