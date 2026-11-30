@@ -67,6 +67,12 @@ func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey string, opt Copy
 		return nil, err
 	}
 
+	// 目标桶读锁：COPY 会写目标对象的 meta.json，必须与目标桶的
+	// 删除互斥，否则删桶后仍可能把对象目录重建出来。源桶只读快照，
+	// 不需要锁。
+	unlockBucket := s.bucketLocks.RLock(dstBucket)
+	defer unlockBucket()
+
 	if _, err := s.loadBucketMeta(dstBucket); err != nil {
 		return nil, err
 	}

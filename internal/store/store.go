@@ -136,6 +136,12 @@ type Store struct {
 
 	locks *keyLocker
 
+	// bucketLocks 协调桶的生命周期与桶内写入：建/删桶持写锁，所有可能
+	// 在桶目录下新建文件的写路径持读锁。没有它时，DeleteBucket 判空与
+	// RemoveAll 之间的窗口可以插入一次 PutObject，后者重建桶目录，
+	// 留下"无 bucket.json 却含对象"的孤儿目录 —— 同名重建后旧对象复活。
+	bucketLocks *keyRWLocker
+
 	// lastScrub 保存最近一轮成功完成的全量完整性巡检摘要，见 integrity.go。
 	// 用 atomic.Pointer 而不是互斥锁：写方每 24 小时一次，读方是 /metrics
 	// 抓取，二者都不值得为一次指针读去抢锁。
@@ -264,6 +270,7 @@ func Open(opt Options) (*Store, error) {
 		cors:            make(map[string]*CORSConfiguration),
 		metaCache:       newObjectMetaCache(defaultMetaCacheBytes, defaultMetaCacheEntries),
 		locks:           newKeyLocker(),
+		bucketLocks:     newKeyRWLocker(),
 		pending:         make(map[string]int),
 		gcGrace:         gcGrace,
 	}
@@ -454,15 +461,15 @@ func (s *Store) CreateBucket(name string) error {
 	if err := validateBucketName(name); err != nil {
 		return err
 	}
-	// 同一桶的生命周期操作（建/删）串行化。没有这把锁时，两个并发的
-	// 同名建桶都会先读到"不存在"，随后各自建目录、写元数据并返回
-	// 200，违背 AWS "已拥有返回 409" 的契约；建桶与删桶交错还可能让
-	// 建桶返回成功、桶却已被删除。
+	// 同一桶的生命周期操作（建/删）串行化，并与桶内写路径互斥。
+	// 没有这把锁时，两个并发的同名建桶都会先读到"不存在"，随后各自
+	// 建目录、写元数据并返回 200，违背 AWS "已拥有返回 409" 的契约；
+	// 建桶与删桶交错还可能让建桶返回成功、桶却已被删除。
 	//
-	// 锁 key 以 ':' 开头：对象锁是 `<bucket>\x00<key>`、分片锁是
-	// `mpu:<id>`，首字符都是字母或数字（桶名规则决定），因此不会与其
-	// 它锁碰撞。粒度是单桶，不同桶的建删互不阻塞。
-	unlock := s.locks.Lock(":bucket:" + name)
+	// 写锁而非互斥锁：它与写路径的读锁共用条目，删除桶必须等在途的
+	// PutObject/COPY/MPU 落盘结束，否则一次并发写会在 RemoveAll 之后
+	// 重建桶目录，制造无元数据的孤儿桶。粒度是单桶，不同桶互不阻塞。
+	unlock := s.bucketLocks.Lock(name)
 	defer unlock()
 
 	if _, err := s.loadBucketMeta(name); err == nil {
@@ -488,9 +495,10 @@ func (s *Store) CreateBucket(name string) error {
 
 // DeleteBucket 删除空 bucket。非空返回 ErrBucketNotEmpty。
 func (s *Store) DeleteBucket(name string) error {
-	// 与 CreateBucket 共用桶级锁：否则删桶的 RemoveAll 可能落在一次
-	// 并发建桶的 MkdirAll 与写元数据之间，建桶返回成功但桶已不存在。
-	unlock := s.locks.Lock(":bucket:" + name)
+	// 与 CreateBucket 共用桶级写锁，并等待所有在途写入结束：
+	// 否则判空与 RemoveAll 之间的窗口能让一次并发 PUT 在目录删除后
+	// 把它重建出来，留下无 bucket.json 的孤儿桶（同名重建时旧对象复活）。
+	unlock := s.bucketLocks.Lock(name)
 	defer unlock()
 
 	if _, err := s.loadBucketMeta(name); err != nil {

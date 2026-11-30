@@ -221,6 +221,7 @@ go test -run=^$ -fuzz=^FuzzServeHTTPAuth$ -fuzztime=20s ./internal/s3api
 - 重启：对象保留、分片上传状态保留、格式版本拒绝启动、`bucket.json` 缺失或损坏时桶与对象仍可访问（`internal/store/bucket_heal_test.go`）。
 - 垃圾回收：`bucket.json` 运行期损坏、`ListBuckets` 已跳过该桶时，GC 仍按桶目录枚举对象元数据，该桶引用的块不被回收，真正的孤儿块照常回收（`TestSweepGarbageProtectsObjectsUnderCorruptBucketMeta`）。
 - 并发：同 key 并发写后内容与某一份完整输入逐字节相等；写入期间持续读取不出现撕裂；同名并发建桶只有一个成功、其余得到 `ErrBucketExists`，建删交错只出现成功/已存在/不存在三种结果且无死锁（`TestConcurrentCreateBucketOnlyOneSucceeds`、`TestConcurrentCreateDeleteBucketSerializes`）。
+- 桶删除与写入互斥：用 gate 文件系统把 `RemoveAll` 完成后的窗口拉长，断言删桶未释放写锁时并发 `PutObject` 不能返回，释放后得到 `ErrBucketNotFound`，且同名重建的桶里没有残留对象（`TestDeleteBucketWaitsForInFlightPut`）。
 - 损坏：直接改动 CAS 中一个字节后读取应报错而非返回错误数据；元数据损坏与块表截断的处理。JSON 合法但结构不自洽（块表截断/偏移空洞/长度非正、分片总长不符、未知布局）时，`OpenObject` 与 `CopyObject` 必须返回 `ErrCorrupt`（`TestOpenObjectRejectsStructurallyCorruptMeta`）。
 - MPU 分片状态损坏：就地篡改 `parts/<n>.json` 的五类不自洽（版本、`Size` 与块表合计不符、块偏移空洞、块哈希非法、ETag 非 MD5）后，`ListParts` 与 `Complete` 都必须返回 `ErrCorrupt`，且**不得提交对象**（随后 `OpenObject` 报 `ErrNoSuchKey`）；拒绝不消耗会话，状态修复后同一 uploadId 仍可完成（`TestCompleteMultipartRejectsCorruptPartState`）。
 

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // openConcurrencyStore 打开一个块大小 64 KiB 的存储。
@@ -138,6 +139,102 @@ func TestConcurrentCreateDeleteBucketSerializes(t *testing.T) {
 		t.Fatalf("收尾后 BucketExists = %v, %v，期望存在", ok, err)
 	}
 	assertNoTmpResidue(t, s.Root())
+}
+
+// gatedRemoveFS 在删除指定路径**完成后**阻塞，并通知测试。
+//
+// 用于把 DeleteBucket 的"RemoveAll 已完成、尚未释放桶锁/失效缓存"
+// 这个短暂窗口拉长到足以插入一次并发写入 —— 这是唯一能确定性复现
+// "写路径重建已删除桶目录"的手段。
+type gatedRemoveFS struct {
+	FileSystem
+	path    string
+	reached chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedRemoveFS) RemoveAll(path string) error {
+	err := g.FileSystem.RemoveAll(path)
+	if path == g.path {
+		g.once.Do(func() { close(g.reached) })
+		<-g.release
+	}
+	return err
+}
+
+// TestDeleteBucketWaitsForInFlightPut 锁住桶级写锁与写路径读锁的协调：
+// 删桶的 RemoveAll 一旦完成，任何在途 PUT 都不得再把桶目录建回来。
+//
+// 没有这把锁时，并发 PUT 在 DeleteBucket 判空之后仍读得到缓存的桶元数据，
+// 于是把 objects/ 目录与对象 meta.json 重新写出来，留下一个没有
+// bucket.json 的孤儿桶；同名重建后旧对象会"复活"。
+func TestDeleteBucketWaitsForInFlightPut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("并发测试在 -short 下跳过")
+	}
+	root := filepath.Join(t.TempDir(), "data")
+	gate := &gatedRemoveFS{
+		FileSystem: OSFS(),
+		reached:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	s, err := Open(Options{Root: root, FS: gate})
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	if err := s.CreateBucket("bkt"); err != nil {
+		t.Fatalf("CreateBucket 失败: %v", err)
+	}
+	gate.path = s.bucketDir("bkt")
+
+	delErr := make(chan error, 1)
+	go func() { delErr <- s.DeleteBucket("bkt") }()
+	<-gate.reached // 桶目录已被移除，DeleteBucket 仍持有桶写锁
+
+	putErr := make(chan error, 1)
+	go func() {
+		payload := []byte("late-writer")
+		_, err := s.PutObject("bkt", "late", bytes.NewReader(payload), PutOptions{
+			ExpectedSize: int64(len(payload)),
+		})
+		putErr <- err
+	}()
+
+	// 活性探针：删桶仍被 gate 卡住（桶写锁未释放）时，PUT 必须被挡在
+	// 桶读锁之外。没有互斥时它会在毫秒级完成，因此 200ms 足够区分
+	// "被锁住"和"已经写完"，不依赖精确时序。
+	select {
+	case err := <-putErr:
+		close(gate.release)
+		<-delErr
+		t.Fatalf("删桶尚未完成时并发 PUT 已返回 %v，说明写路径未与桶删除互斥", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(gate.release)
+	if err := <-delErr; err != nil {
+		t.Fatalf("DeleteBucket 失败: %v", err)
+	}
+	err = <-putErr
+	if !errors.Is(err, ErrBucketNotFound) {
+		t.Fatalf("并发 PUT 得到 %v，期望桶不存在", err)
+	}
+	if ok, err := s.BucketExists("bkt"); err != nil || ok {
+		t.Fatalf("删除后 BucketExists = %v, %v，期望不存在", ok, err)
+	}
+
+	// 用户可见的危害：同名重建后旧对象不得复活。
+	if err := s.CreateBucket("bkt"); err != nil {
+		t.Fatalf("重建桶失败: %v", err)
+	}
+	res, err := s.ListObjects("bkt", ListOptions{MaxKeys: 100})
+	if err != nil {
+		t.Fatalf("ListObjects 失败: %v", err)
+	}
+	if len(res.Objects) != 0 {
+		t.Fatalf("重建后的桶里有 %d 个残留对象，期望 0", len(res.Objects))
+	}
 }
 
 // TestConcurrentPutSameKeySerializes 让 32 个写者同时覆盖同一个 key。

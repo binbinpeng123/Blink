@@ -246,6 +246,11 @@ func (s *Store) CreateMultipartUpload(bucket, key string, opt CreateMultipartOpt
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
+	// 桶级读锁：会话本身落在 multipart/ 下（不随桶目录删除），但
+	// Complete 最终要写桶内对象。若不与删桶互斥，一次在判空之后创建的
+	// 会话会让 Complete 在已删除的桶里重建出对象目录。
+	unlockBucket := s.bucketLocks.RLock(bucket)
+	defer unlockBucket()
 	if _, err := s.loadBucketMeta(bucket); err != nil {
 		return nil, err
 	}
@@ -918,6 +923,12 @@ func (s *Store) CompleteMultipartUpload(bucket, key, uploadID string, parts []Co
 	if len(parts) == 0 {
 		return nil, fmt.Errorf("%w: 分片列表为空", ErrInvalidPartOrder)
 	}
+
+	// 锁顺序全包统一为：桶读锁 → uploadId 锁 → key 锁。桶读锁放在最外层，
+	// 使 Complete 落盘期间删桶必须等待 —— 否则对象目录会在 RemoveAll 之后
+	// 被重建，留下没有 bucket.json 的孤儿桶。
+	unlockBucket := s.bucketLocks.RLock(bucket)
+	defer unlockBucket()
 
 	unlockMPU := s.locks.Lock("mpu:" + uploadID)
 	defer unlockMPU()
