@@ -19,6 +19,30 @@ type writeConditions struct {
 	ifMatchAny bool
 }
 
+// DeleteOptions 是条件删除的输入；零值表示无条件删除。
+//
+// 只暴露 If-Match 两种形式：S3 的 DeleteObject 条件删除仅支持
+// `If-Match: "etag"` 与 `If-Match: *`，不存在 If-None-Match 的删除语义。
+type DeleteOptions struct {
+	// IfMatchETag 对应 `If-Match: "etag"`：当前对象 ETag 强匹配才删除。
+	IfMatchETag string
+	// IfMatchAny 对应 `If-Match: *`：对象存在才删除。
+	IfMatchAny bool
+}
+
+// conditions 把 DeleteOptions 上的条件字段归一成存储层判定结构。
+func (o DeleteOptions) conditions() writeConditions {
+	return writeConditions{
+		ifMatchETag: o.IfMatchETag,
+		ifMatchAny:  o.IfMatchAny,
+	}
+}
+
+// IsConditional 报告这次删除是否带有必须判定的前置条件。
+func (o DeleteOptions) IsConditional() bool {
+	return o.IfMatchETag != "" || o.IfMatchAny
+}
+
 // conditions 把 PutOptions 上的条件字段归一成存储层判定结构。
 func (o PutOptions) conditions() writeConditions {
 	return writeConditions{

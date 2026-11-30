@@ -166,7 +166,7 @@ type writeConditions struct {
 func parseConditionETag(header, raw string) (etag string, weak bool, e *s3err.Error) {
 	if strings.Contains(raw, ",") {
 		return "", false, s3err.New(s3err.CodeInvalidArgument).
-			WithMessage("写请求的 " + header + " 只支持单个 ETag 或 `*`。")
+			WithMessage("请求的 " + header + " 只支持单个 ETag 或 `*`。")
 	}
 	weak = strings.HasPrefix(raw, "W/")
 	if weak {
@@ -225,6 +225,33 @@ func parseWriteConditions(r *http.Request) (writeConditions, *s3err.Error) {
 	}
 	cond.ifMatchETag = etag
 	return cond, nil
+}
+
+// parseDeleteConditions 解析 DELETE 上的 If-Match。
+//
+// 删除只支持 If-Match 一种前置条件（S3 条件删除的语义就是"仅当版本未变
+// 才删"）。其余条件头由 handler 在进入存储层之前显式 501 —— 静默忽略
+// 会把"有条件的删除"降级成无条件删除，比少一个特性危险得多。
+func parseDeleteConditions(r *http.Request) (store.DeleteOptions, *s3err.Error) {
+	var opt store.DeleteOptions
+	raw := strings.TrimSpace(r.Header.Get("If-Match"))
+	if raw == "" {
+		return opt, nil
+	}
+	if raw == "*" {
+		opt.IfMatchAny = true
+		return opt, nil
+	}
+	etag, weak, err := parseConditionETag("If-Match", raw)
+	if err != nil {
+		return opt, err
+	}
+	if weak {
+		return opt, s3err.New(s3err.CodePreconditionFailed).
+			WithMessage("If-Match 使用强比较，弱标签（W/）永不匹配。")
+	}
+	opt.IfMatchETag = etag
+	return opt, nil
 }
 
 // parseContentMD5 把头部里的 base64 Content-MD5 转成小写十六进制。

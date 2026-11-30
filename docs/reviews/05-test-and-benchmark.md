@@ -212,6 +212,8 @@ go test -run=^$ -fuzz=^FuzzServeHTTPAuth$ -fuzztime=20s ./internal/s3api
 - 用户元数据 2 KB 上限：`PutObject`、`CreateMultipartUpload`、`REPLACE` 的 `CopyObject` 超限 → `400 MetadataTooLarge` 且不留下对象/会话；恰好 2048 字节的边界值原样往返。
 - 未实现能力请求头：CreateBucket/PutObject/CreateMultipartUpload 上的 ACL、标签、Object Lock、SSE、网站重定向头 → `501 NotImplemented`，且不留下桶/对象/会话；UploadPart/Complete 的 SSE 头 → `501` 且不消耗会话；`x-amz-expected-bucket-owner` 等无落盘语义的头仍被忽略（不过度拒绝）。
 - Range 全部形态、条件请求 304/412、多区间返回 501。
+- 条件删除：`DELETE` 的 `If-Match`（匹配、不匹配、弱标签、`If-Match:*`、对象不存在、墓碑/过期）与 `DeleteObjects` 逐项 `<ETag>`（匹配、不匹配、空值、`*`、弱标签）按单对象与批量两种粒度验证；DELETE 上的其余条件头与批量请求级条件头 → `501`；条件失败不得删除对象（`TestDeleteObjectIfMatchETag`、`TestDeleteObjectIfMatchAny`、`TestDeleteObjectIfMatchOverHTTP`、`TestDeleteObjectsConditionalOverHTTP`）。
+- 条件删除的并发不变式：覆盖写与持有旧 ETag 的条件删除并发执行，最终对象必须始终是新版本，删除错误只允许 nil 或 `ErrPreconditionFailed`（`TestDeleteObjectIfDoesNotDeleteNewerVersion`）。
 - ListObjectsV2 分页（断言无重复无遗漏）、前缀、分隔符折叠、`start-after`、UTF-8 字节序、`encoding-type=url`。
 - 分片上传正常路径、ETag 格式、分片过小、序号错乱、ETag 不匹配、中止后完成返回 404。
 - MPU 校验和：会话后置采用算法后，列入 Complete 的无校验和分片 → `400 InvalidArgument` 而非 500；用同一算法补传该分片后可完成；只列带校验和分片完成同一次上传合法（`TestCompleteMultipartLateAdoptionMissingPartChecksum`、`TestCompleteMultipartLateAdoptionSubset`、`TestCompleteMultipartMixedChecksumParts`）。

@@ -232,7 +232,8 @@ func (s *Store) copyBlockSegment(w io.Writer, b BlockDesc, start, stop int64) er
 	return nil
 }
 
-// DeleteObject 删除对象当前版本的元数据。
+// DeleteObject 无条件删除对象当前版本的元数据，等价于
+// DeleteObjectIf(..., DeleteOptions{})。
 //
 // 幂等：对象不存在也返回 nil（02 文档）。桶不存在则返回 ErrBucketNotFound ——
 // 这一项刻意不幂等，因为"桶都没了"和"对象不在"对客户端是两种不同的状况，
@@ -241,18 +242,53 @@ func (s *Store) copyBlockSegment(w io.Writer, b BlockDesc, start, stop int64) er
 // 只删除 meta.json 所在的目录，**不碰 CAS 块**：块可能被其他 key 去重引用
 // （创新 A），而且是内容寻址的不可变文件，只能由 GC 在确认无引用后回收。
 func (s *Store) DeleteObject(bucket, key string) error {
+	return s.DeleteObjectIf(bucket, key, DeleteOptions{})
+}
+
+// DeleteObjectIf 删除对象，可选地要求当前 ETag 匹配（S3 条件删除）。
+//
+// 条件判定必须在 key 锁内完成，并且与删除 meta 目录处于同一个临界区：
+// 检查与删除之间插入一次覆盖写，就会把新版本删掉 —— 这正是条件删除
+// 要避免的"误删新版本"。
+//
+// 墓碑与已过期对象在逻辑上不存在：带 If-Match（`*` 或具体 ETag）时
+// 一律 412，与条件写保持一致。
+//
+// 桶读锁同时关闭了一个 ABA 窗口：删除与"删桶 → 同名重建 → 新对象写入"
+// 交错时，旧删除不得删掉新桶里的同名对象。锁序与其它写路径一致：
+// 桶读锁 → key 锁。
+func (s *Store) DeleteObjectIf(bucket, key string, opt DeleteOptions) error {
 	if err := validateBucketName(bucket); err != nil {
 		return err
 	}
 	if err := validateKey(key); err != nil {
 		return err
 	}
+
+	unlockBucket := s.bucketLocks.RLock(bucket)
+	defer unlockBucket()
+
 	if _, err := s.loadBucketMeta(bucket); err != nil {
 		return err
 	}
 
 	unlock := s.locks.Lock(bucket + "\x00" + key)
 	defer unlock()
+
+	// 无条件删除不值得多读一次 meta：批量删除是热路径，每 key 一次
+	// 元数据读放大并不便宜，而零条件在 checkWriteConditions 里恒成立。
+	if opt.IsConditional() {
+		prev, err := s.loadObjectMeta(bucket, key)
+		switch {
+		case errors.Is(err, ErrNoSuchKey):
+			prev = nil
+		case err != nil:
+			return err
+		}
+		if err := s.checkWriteConditions(prev, opt.conditions()); err != nil {
+			return err
+		}
+	}
 
 	// 先失效缓存再删盘：即便 RemoveAll 失败，后续读取也必须回到盘上
 	// 确认，而不是继续返回一份内存里的旧元数据。

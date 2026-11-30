@@ -230,3 +230,115 @@ func TestDeleteObjectsBodyLimit(t *testing.T) {
 		t.Errorf("Code = %q，期望 MalformedXML", got)
 	}
 }
+
+// deleteObjectsBodyWithETag 把 (key, etag) 逐项拼成带 <ETag> 的请求体。
+func deleteObjectsBodyWithETag(items []struct{ key, etag string }) string {
+	var b strings.Builder
+	b.WriteString("<Delete>")
+	for _, it := range items {
+		b.WriteString("<Object><Key>" + it.key + "</Key><ETag>" + it.etag + "</ETag></Object>")
+	}
+	b.WriteString("</Delete>")
+	return b.String()
+}
+
+// TestDeleteObjectsConditionalOverHTTP 验证逐项 <ETag> 的批量条件删除：
+// 匹配才删，不匹配只在该条回 PreconditionFailed，其余条目照常处理。
+func TestDeleteObjectsConditionalOverHTTP(t *testing.T) {
+	h := objectTestServer(t)
+	dropETag := putObject(t, h, "/bkt/drop", "drop", nil).Header().Get("ETag")
+	keepETag := putObject(t, h, "/bkt/keep", "keep", nil).Header().Get("ETag")
+
+	t.Run("ETag 匹配", func(t *testing.T) {
+		rec := doDeleteObjects(t, h, "bkt", deleteObjectsBodyWithETag([]struct{ key, etag string }{
+			{"drop", dropETag},
+		}), nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("状态码 = %d，期望 200 (%s)", rec.Code, rec.Body.String())
+		}
+		out := decodeDeleteResult(t, rec)
+		if len(out.Deleted) != 1 || out.Deleted[0].Key != "drop" || len(out.Errors) != 0 {
+			t.Fatalf("结果 = %+v，期望 drop 成功且无错误", out)
+		}
+		if rec := do(t, h, http.MethodGet, "/bkt/drop"); rec.Code != http.StatusNotFound {
+			t.Fatalf("删除后 GET 状态码 = %d，期望 404", rec.Code)
+		}
+	})
+
+	t.Run("ETag 不匹配", func(t *testing.T) {
+		rec := doDeleteObjects(t, h, "bkt", deleteObjectsBodyWithETag([]struct{ key, etag string }{
+			{"keep", `"` + strings.Repeat("0", 32) + `"`},
+		}), nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("状态码 = %d，期望 200 —— 单条失败不是请求级错误", rec.Code)
+		}
+		out := decodeDeleteResult(t, rec)
+		if len(out.Deleted) != 0 || len(out.Errors) != 1 || out.Errors[0].Key != "keep" {
+			t.Fatalf("结果 = %+v，期望只含 keep 的 Error", out)
+		}
+		if out.Errors[0].Code != string(s3err.CodePreconditionFailed) {
+			t.Errorf("单条错误码 = %q，期望 PreconditionFailed", out.Errors[0].Code)
+		}
+		if rec := do(t, h, http.MethodGet, "/bkt/keep"); rec.Code != http.StatusOK {
+			t.Fatalf("412 后 GET 状态码 = %d，期望 200", rec.Code)
+		}
+	})
+
+	// 空 <ETag> 是写法错误：客户端以为带了条件，实际没有，
+	// 必须作为该条失败而不是退化成无条件删除。
+	t.Run("ETag 为空", func(t *testing.T) {
+		body := `<Delete><Object><Key>keep</Key><ETag></ETag></Object></Delete>`
+		rec := doDeleteObjects(t, h, "bkt", body, nil)
+		out := decodeDeleteResult(t, rec)
+		if len(out.Deleted) != 0 || len(out.Errors) != 1 {
+			t.Fatalf("结果 = %+v，期望只含 1 条 Error", out)
+		}
+		if out.Errors[0].Code != string(s3err.CodeInvalidArgument) {
+			t.Errorf("单条错误码 = %q，期望 InvalidArgument", out.Errors[0].Code)
+		}
+		if rec := do(t, h, http.MethodGet, "/bkt/keep"); rec.Code != http.StatusOK {
+			t.Fatalf("GET 状态码 = %d，期望 200", rec.Code)
+		}
+	})
+
+	// 弱标签与单对象 DELETE 一致：强比较下永不匹配，只影响该条。
+	t.Run("弱标签", func(t *testing.T) {
+		rec := doDeleteObjects(t, h, "bkt", deleteObjectsBodyWithETag([]struct{ key, etag string }{
+			{"keep", "W/" + keepETag},
+		}), nil)
+		out := decodeDeleteResult(t, rec)
+		if len(out.Deleted) != 0 || len(out.Errors) != 1 {
+			t.Fatalf("结果 = %+v，期望只含 1 条 Error", out)
+		}
+		if out.Errors[0].Code != string(s3err.CodePreconditionFailed) {
+			t.Errorf("单条错误码 = %q，期望 PreconditionFailed", out.Errors[0].Code)
+		}
+		if rec := do(t, h, http.MethodGet, "/bkt/keep"); rec.Code != http.StatusOK {
+			t.Fatalf("GET 状态码 = %d，期望 200", rec.Code)
+		}
+	})
+
+	t.Run("ETag 星号", func(t *testing.T) {
+		rec := doDeleteObjects(t, h, "bkt", deleteObjectsBodyWithETag([]struct{ key, etag string }{
+			{"keep", "*"},
+		}), nil)
+		out := decodeDeleteResult(t, rec)
+		if len(out.Deleted) != 1 || out.Deleted[0].Key != "keep" || len(out.Errors) != 0 {
+			t.Fatalf("结果 = %+v，期望 keep 成功", out)
+		}
+	})
+
+	// 请求级条件头无处安放，必须整请求 501；静默忽略会让批量删除
+	// 在客户端以为有保护的情况下无条件下执行。
+	t.Run("请求级条件头", func(t *testing.T) {
+		rec := doDeleteObjects(t, h, "bkt", deleteObjectsBody("never"), func(r *http.Request) {
+			r.Header.Set("If-Match", "*")
+		})
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("状态码 = %d，期望 501 (%s)", rec.Code, rec.Body.String())
+		}
+		if got := decodeError(t, rec).Code; got != string(s3err.CodeNotImplemented) {
+			t.Errorf("Code = %q，期望 NotImplemented", got)
+		}
+	})
+}

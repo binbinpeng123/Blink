@@ -347,6 +347,12 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 - **幂等**：对象不存在也返回 `204 No Content`（S3 语义，客户端依赖）。
 - 桶不存在 → `404 NoSuchBucket`（此项不幂等）。
 - 删除仅移除当前元数据引用，数据块交由 GC 回收（见 03 文档）。
+- **条件删除**（S3 2025-09 起支持）：`If-Match: "etag"` 要求当前 ETag 强匹配，`If-Match: *` 只要求对象存在。
+  - 判定在存储层 key 锁内完成，且与删除同一临界区：检查与删除之间不会插入覆盖写，因此不会删掉检查之后提交的新版本。
+  - 强比较（RFC 9110 §13.1.1）：带 `W/` 的弱标签永不匹配 → `412`；逗号分隔的多值列表、空 ETag → `400 InvalidArgument`。
+  - 对象不存在时 `If-Match`（含 `*`）→ `412 PreconditionFailed`，不是幂等 `204`；墓碑与已过期对象同样视为不存在。零条件删除保持幂等。
+  - DELETE 上的 `If-None-Match`、`If-Modified-Since`、`If-Unmodified-Since`、`x-amz-if-match-last-modified-time`、`x-amz-if-match-size` → `501 NotImplemented`：这些条件无法兑现，不能降级成无条件删除（后两者 S3 也只在 directory bucket 支持）。
+  - 集群后端尚未实现条件删除 → `501 NotImplemented`，不静默忽略（集群读路径见 08，仍为待评审）。
 
 ### ListObjectsV2 `GET /{bucket}?list-type=2`
 
@@ -388,6 +394,11 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 - 请求体 `<Delete>`，单次最多 1000 个 `<Object>`；超过或 XML 非法 → `400 MalformedXML`；请求体上限 1 MiB。
 - 可选 `Content-MD5`：格式非法 → `400 InvalidDigest`，不匹配 → `400 BadDigest`。
 - `<VersionId>` 非空 → `501 NotImplemented`（整请求拒绝，不静默忽略）。
+- **逐项 `<ETag>` 条件删除**（S3 2025-09 起支持）：与单对象 `If-Match` 同语义，`*` 表示"存在才删"。
+  - 逐项判定，失败只影响该条：不匹配 → 该条 `<Error>PreconditionFailed</Error>`，HTTP 仍为 `200`；空 `<ETag>` → 该条 `InvalidArgument`；弱标签（`W/`）→ 该条 `PreconditionFailed`。
+  - 元素缺失表示无条件删除；元素为空是写法错误，**不得**退化成无条件删除。
+  - 请求级条件头（`If-Match`、`If-None-Match`、`If-Modified-Since`、`If-Unmodified-Since`）无法对应到某一条 key → 整请求 `501 NotImplemented`。
+  - 请求含任一逐项 `<ETag>` 时，后端必须支持条件删除；不支持（如集群）→ 在删除任何对象之前整请求 `501`，避免产生无法安全重试的部分删除。
 - 桶不存在 → 整请求 `404 NoSuchBucket`，不逐条返回。
 - **部分成功是正常响应**：单条失败只出现在 `<Error>` 里，HTTP 仍为 `200`；`<Deleted>`/`<Error>` 按请求顺序返回。
 - `<Quiet>true</Quiet>` 时只返回 `<Error>`。

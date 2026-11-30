@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -260,5 +261,146 @@ func TestPutIfMatchConcurrent(t *testing.T) {
 
 	if okCount.Load() != 1 || failCount.Load() != writers-1 {
 		t.Fatalf("成功 %d / 412 %d，期望 1 / %d", okCount.Load(), failCount.Load(), writers-1)
+	}
+}
+
+// TestDeleteObjectIfMatchETag 验证 `If-Match: "etag"` 删除：
+// 匹配才删，不匹配回 412 且对象必须原封不动。
+func TestDeleteObjectIfMatchETag(t *testing.T) {
+	s := newSmallBlockStore(t, 64, 16)
+	first := putString(t, s, "bkt", "k", "v1")
+
+	if err := s.DeleteObjectIf("bkt", "k", DeleteOptions{IfMatchETag: "deadbeef"}); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("ETag 不匹配时应 412，实际 %v", err)
+	}
+	if _, err := s.OpenObject("bkt", "k"); err != nil {
+		t.Fatalf("失败的 If-Match 删除不应移除对象: %v", err)
+	}
+
+	if err := s.DeleteObjectIf("bkt", "k", DeleteOptions{IfMatchETag: first.ETag}); err != nil {
+		t.Fatalf("ETag 匹配时应删除成功，实际 %v", err)
+	}
+	if _, err := s.OpenObject("bkt", "k"); !errors.Is(err, ErrNoSuchKey) {
+		t.Fatalf("删除后应 404，实际 %v", err)
+	}
+}
+
+// TestDeleteObjectIfMatchAny 验证 `If-Match: *`：只要求对象存在，
+// 且零条件删除不存在的对象仍然幂等返回 nil。
+func TestDeleteObjectIfMatchAny(t *testing.T) {
+	s := newSmallBlockStore(t, 64, 16)
+	putString(t, s, "bkt", "k", "v1")
+
+	if err := s.DeleteObjectIf("bkt", "missing", DeleteOptions{IfMatchAny: true}); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("对象不存在时 If-Match:* 应 412，实际 %v", err)
+	}
+	if err := s.DeleteObjectIf("bkt", "k", DeleteOptions{IfMatchAny: true}); err != nil {
+		t.Fatalf("对象存在时 If-Match:* 应成功，实际 %v", err)
+	}
+	if err := s.DeleteObjectIf("bkt", "k", DeleteOptions{}); err != nil {
+		t.Fatalf("无条件删除不存在的对象应幂等成功，实际 %v", err)
+	}
+}
+
+// TestDeleteObjectIfMatchIgnoresTombstoneAndExpiry 验证墓碑与过期对象
+// 在条件删除里同样视为不存在：带任何 If-Match 都回 412。
+func TestDeleteObjectIfMatchIgnoresTombstoneAndExpiry(t *testing.T) {
+	t.Run("墓碑", func(t *testing.T) {
+		s := newSmallBlockStore(t, 64, 16)
+		first := putString(t, s, "bkt", "k", "v1")
+		if err := s.DeleteObject("bkt", "k"); err != nil {
+			t.Fatalf("DeleteObject 失败: %v", err)
+		}
+		if err := s.DeleteObjectIf("bkt", "k", DeleteOptions{IfMatchETag: first.ETag}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("墓碑上旧 ETag 的 If-Match 应 412，实际 %v", err)
+		}
+		if err := s.DeleteObjectIf("bkt", "k", DeleteOptions{IfMatchAny: true}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("墓碑上 If-Match:* 应 412，实际 %v", err)
+		}
+		// 零条件删除墓碑仍幂等。
+		if err := s.DeleteObjectIf("bkt", "k", DeleteOptions{}); err != nil {
+			t.Fatalf("无条件删除墓碑应幂等成功，实际 %v", err)
+		}
+	})
+
+	t.Run("过期", func(t *testing.T) {
+		clock := &testClock{now: time.Unix(1_700_000_000, 0).UTC()}
+		s := newTTLTestStore(t, clock, map[string]time.Duration{"tmp": time.Minute})
+		mustCreateBucket(t, s, "tmp")
+
+		first := putString(t, s, "tmp", "k", "old")
+		clock.Advance(time.Minute)
+
+		if err := s.DeleteObjectIf("tmp", "k", DeleteOptions{IfMatchETag: first.ETag}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("过期对象上旧 ETag 的 If-Match 应 412，实际 %v", err)
+		}
+		if err := s.DeleteObjectIf("tmp", "k", DeleteOptions{IfMatchAny: true}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("过期对象上 If-Match:* 应 412，实际 %v", err)
+		}
+	})
+}
+
+// TestDeleteObjectIfBucketNotFound 验证桶不存在时条件删除与非条件删除
+// 都回 ErrBucketNotFound，而不是被 NoSuchKey 混为一谈。
+func TestDeleteObjectIfBucketNotFound(t *testing.T) {
+	s := newSmallBlockStore(t, 64, 16)
+	if err := s.DeleteObjectIf("nope", "k", DeleteOptions{}); !errors.Is(err, ErrBucketNotFound) {
+		t.Fatalf("无条件删除应为 ErrBucketNotFound，实际 %v", err)
+	}
+	if err := s.DeleteObjectIf("nope", "k", DeleteOptions{IfMatchAny: true}); !errors.Is(err, ErrBucketNotFound) {
+		t.Fatalf("条件删除应为 ErrBucketNotFound，实际 %v", err)
+	}
+}
+
+// TestDeleteObjectIfDoesNotDeleteNewerVersion 是条件删除的核心不变式：
+// 拿着旧 ETag 的删除，无论与覆盖写怎样交错，都不能删掉新版本。
+//
+// 条件判定若不在 key 锁内与删除同临界区，就会出现"判定看到旧版本 →
+// 覆盖写提交 → 删除把新版本删掉"的丢失更新窗口。这个测试用真实的
+// 并发交错反复触发那个窗口，而不是假设调度器会恰好命中。
+func TestDeleteObjectIfDoesNotDeleteNewerVersion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("并发不变式测试在 -short 下跳过")
+	}
+	s := newSmallBlockStore(t, 64, 16)
+
+	const rounds = 100
+	for i := 0; i < rounds; i++ {
+		oldBody := fmt.Sprintf("old-%d", i)
+		newBody := fmt.Sprintf("new-%d", i)
+		old := putString(t, s, "bkt", "k", oldBody)
+
+		var wg sync.WaitGroup
+		var delErr, putErr error
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			delErr = s.DeleteObjectIf("bkt", "k", DeleteOptions{IfMatchETag: old.ETag})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, putErr = s.PutObject("bkt", "k", bytes.NewReader([]byte(newBody)), PutOptions{
+				ExpectedSize: int64(len(newBody)),
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if putErr != nil {
+			t.Fatalf("第 %d 轮覆盖写失败: %v", i, putErr)
+		}
+		if delErr != nil && !errors.Is(delErr, ErrPreconditionFailed) {
+			t.Fatalf("第 %d 轮条件删除出现意外错误: %v", i, delErr)
+		}
+		meta, err := s.loadObjectMeta("bkt", "k")
+		if err != nil {
+			t.Fatalf("第 %d 轮新版本被条件删除丢了: %v", i, err)
+		}
+		if got := string(readBlocks(t, s, meta)); got != newBody {
+			t.Fatalf("第 %d 轮最终内容 = %q，期望 %q", i, got, newBody)
+		}
 	}
 }
