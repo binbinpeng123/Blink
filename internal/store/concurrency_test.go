@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -44,6 +45,99 @@ func readObjectNoFatal(s *Store, key string) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// TestConcurrentCreateBucketOnlyOneSucceeds 锁住桶级生命周期锁：
+// 同名并发建桶只能有一个成功，其余必须得到 ErrBucketExists，
+// 而不是各自读到"不存在"后都返回成功。
+func TestConcurrentCreateBucketOnlyOneSucceeds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("并发压力测试在 -short 下跳过")
+	}
+	s, err := Open(Options{Root: filepath.Join(t.TempDir(), "data")})
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+
+	const creators = 32
+	start := make(chan struct{})
+	errs := make([]error, creators)
+	var wg sync.WaitGroup
+	for i := 0; i < creators; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs[i] = s.CreateBucket("race-bucket")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	successes := 0
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, ErrBucketExists):
+			// 期望：输给先完成的一方。
+		default:
+			t.Fatalf("创建者 %d 得到意外错误: %v", i, err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("同名并发建桶成功 %d 次，期望恰好 1 次", successes)
+	}
+	if ok, err := s.BucketExists("race-bucket"); err != nil || !ok {
+		t.Fatalf("BucketExists = %v, %v，期望存在", ok, err)
+	}
+	assertNoTmpResidue(t, s.Root())
+}
+
+// TestConcurrentCreateDeleteBucketSerializes 让建桶与删桶在同一桶上交错，
+// 断言只出现契约内的三种结果（成功 / 已存在 / 不存在），没有死锁，
+// 且结束后桶状态与最后一次操作一致。
+func TestConcurrentCreateDeleteBucketSerializes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("并发压力测试在 -short 下跳过")
+	}
+	s, err := Open(Options{Root: filepath.Join(t.TempDir(), "data")})
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+
+	const workers = 8
+	const rounds = 40
+	var wg sync.WaitGroup
+	badOnce := sync.Once{}
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			for r := 0; r < rounds; r++ {
+				if err := s.CreateBucket("flap"); err != nil && !errors.Is(err, ErrBucketExists) {
+					badOnce.Do(func() { t.Errorf("创建者 %d: %v", i, err) })
+					return
+				}
+				if err := s.DeleteBucket("flap"); err != nil && !errors.Is(err, ErrBucketNotFound) {
+					badOnce.Do(func() { t.Errorf("删除者 %d: %v", i, err) })
+					return
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if err := s.CreateBucket("flap"); err != nil && !errors.Is(err, ErrBucketExists) {
+		t.Fatalf("收尾建桶失败: %v", err)
+	}
+	if ok, err := s.BucketExists("flap"); err != nil || !ok {
+		t.Fatalf("收尾后 BucketExists = %v, %v，期望存在", ok, err)
+	}
+	assertNoTmpResidue(t, s.Root())
 }
 
 // TestConcurrentPutSameKeySerializes 让 32 个写者同时覆盖同一个 key。
