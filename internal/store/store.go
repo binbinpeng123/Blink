@@ -454,6 +454,17 @@ func (s *Store) CreateBucket(name string) error {
 	if err := validateBucketName(name); err != nil {
 		return err
 	}
+	// 同一桶的生命周期操作（建/删）串行化。没有这把锁时，两个并发的
+	// 同名建桶都会先读到"不存在"，随后各自建目录、写元数据并返回
+	// 200，违背 AWS "已拥有返回 409" 的契约；建桶与删桶交错还可能让
+	// 建桶返回成功、桶却已被删除。
+	//
+	// 锁 key 以 ':' 开头：对象锁是 `<bucket>\x00<key>`、分片锁是
+	// `mpu:<id>`，首字符都是字母或数字（桶名规则决定），因此不会与其
+	// 它锁碰撞。粒度是单桶，不同桶的建删互不阻塞。
+	unlock := s.locks.Lock(":bucket:" + name)
+	defer unlock()
+
 	if _, err := s.loadBucketMeta(name); err == nil {
 		return ErrBucketExists
 	} else if !errors.Is(err, ErrBucketNotFound) {
@@ -477,6 +488,11 @@ func (s *Store) CreateBucket(name string) error {
 
 // DeleteBucket 删除空 bucket。非空返回 ErrBucketNotEmpty。
 func (s *Store) DeleteBucket(name string) error {
+	// 与 CreateBucket 共用桶级锁：否则删桶的 RemoveAll 可能落在一次
+	// 并发建桶的 MkdirAll 与写元数据之间，建桶返回成功但桶已不存在。
+	unlock := s.locks.Lock(":bucket:" + name)
+	defer unlock()
+
 	if _, err := s.loadBucketMeta(name); err != nil {
 		return err
 	}
