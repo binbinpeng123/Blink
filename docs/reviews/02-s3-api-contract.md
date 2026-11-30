@@ -532,14 +532,15 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 - 免签名端点：`/healthz`、`/readyz`、`/version`、`/metrics`。
 - **CORS 预检（`OPTIONS`）在签名校验之前处理**：浏览器发预检时不会携带 `Authorization`，若先验签则所有跨源请求都会在预检阶段失败。这是浏览器规范要求的顺序，不是鉴权缺口——真正的 `PUT`/`GET`/`DELETE` 请求仍必须签名（回归测试 `TestCORSBypassesAuthOnlyForPreflight` 固定这一点）。
 
-### SigV4 实现的四个易错点
+### SigV4 实现的五个易错点
 
-实现于 `internal/sigv4/`，协议规范本身不再赘述，但以下四点写错会导致客户端全线签名失败：
+实现于 `internal/sigv4/`，协议规范本身不再赘述，但以下五点写错会导致客户端全线签名失败或留下可重放的签名：
 
 1. **CanonicalURI 使用未解码的原始路径，且不做 `path.Clean`**。S3 的 signing name 使 URI 规范化与其它 AWS 服务不同。必须使用原始请求路径字节，而非解码后的路径。
 2. **CanonicalQueryString 自行解析原始查询串并按字节序排序**。同名参数按值排序；无值参数编码为 `name=`（如 `?uploads` → `uploads=`）。不得使用会解码、合并参数的标准查询解析器。
 3. **CanonicalHeaders 严格按客户端声明的 `SignedHeaders` 取**，头名小写、值前后空白裁剪、内部连续空白折叠为单个空格、同名多值以逗号连接。多包含或漏包含任一签名头都会导致不匹配。
 4. **HashedPayload 取自 `X-Amz-Content-SHA256`**。普通请求须校验请求体哈希；`UNSIGNED-PAYLOAD` 按字面量处理；HTTP 下该头缺失应拒绝请求。
+5. **`SignedHeaders` 必须包含 `host`**。method/path/query/body 都不标识目标主机，不签 host 的签名可被原样重放到任何解析到相同凭据的主机或边缘节点。头部签名与 Presigned URL 两条路径都在比对签名之前按字面 `host` 检查，缺失即 `400 AuthorizationHeaderMalformed`（`TestVerifyRequiresSignedHost`、`TestVerifyPresignedRequiresSignedHost`）。官方 SDK 与 aws-cli 始终签 host，不影响合规客户端。
 
 签名密钥为四层 HMAC 派生，末层字面量为 `aws4_request`；签名比较必须使用常数时间比较。
 
