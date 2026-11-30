@@ -80,6 +80,14 @@ func (s *Store) initDiskMeta() error {
 		s.nodeID = id
 		return nil
 	}
+	if m.FormatVersion < 1 {
+		// 0 等价于"字段缺失"（JSON 零值）：`{}` 或别的系统留下的同名
+		// JSON 都会被解到这里。放行等于绕过"这块盘属于 Blink"的唯一凭据，
+		// 随后在别人的目录上创建 buckets/ —— 正是 diskMeta 注释里要防的事。
+		return fmt.Errorf("%w: %s 的格式版本 %d 无效：合法版本从 1 开始，"+
+			"该文件可能来自其它系统或已损坏",
+			ErrCorrupt, metaFileName, m.FormatVersion)
+	}
 	if m.FormatVersion > formatVersion {
 		return fmt.Errorf("%w: 磁盘格式版本 %d 高于本二进制支持的 %d，"+
 			"请升级 Blink 后再挂载该数据目录",
