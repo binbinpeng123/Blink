@@ -46,10 +46,12 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request, buck
 //
 // 执行顺序刻意如此：
 //
-//	打开对象 → 条件请求 → 常规响应头 → Range → Content-Length → 状态码 → 响应体
+//	打开对象 → 条件请求 → partNumber/Range → 常规响应头 → Content-Length → 状态码 → 响应体
 //
 // 条件请求必须在 Range 之前：304/412 的语义是"这次请求整体不成立"，
 // 此时再解析 Range 既无意义，也会让 304 响应的头部形状不一致。
+// Range 必须在常规响应头之前：400/416 不是对象内容，不能带上对象自身的
+// 实体头 —— 尤其 Content-Encoding，客户端会按它去解码 XML 错误体。
 // Content-Length 必须在 WriteHeader 之前设置 —— 一旦状态码写出，
 // 再设头部就无效了。
 func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, bucket, key, reqID string) {
@@ -106,11 +108,12 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 
 	h := w.Header()
-	setObjectHeaders(h, info)
-	// 覆盖必须在 setObjectHeaders 之后：先写对象自身元数据，再让
-	// 本次请求的 response-* 覆盖它。顺序反了会让覆盖被元数据盖回去。
-	applyResponseOverrides(h, overrides)
 
+	// partNumber 与 Range 先于常规响应头解析：这两步的失败（400/416）
+	// 都是错误响应，不能携带对象自身的实体头。带 Content-Encoding: gzip
+	// 的对象回 416 时，若把该头一并发出，Go 客户端与 curl --compressed
+	// 会按 gzip 解码 XML 错误体，客户端拿到的是解压失败而不是 S3 错误码。
+	//
 	// partNumber 把响应的"单位"从对象换成单个分片：Range 在分片内解析，
 	// 但 Content-Range 仍用对象绝对偏移，客户端才能按分片拼回完整对象。
 	part, partErr := objectPart(r, info)
@@ -121,9 +124,6 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, bucket, key
 	base, span := int64(0), info.Size
 	if part != nil {
 		base, span = part.Offset, part.Size
-		// 只有分片请求才回传分片总数：普通 GET 不需要它，
-		// 给所有响应加头部只会增加无谓的字节。
-		h.Set("x-amz-mp-parts-count", strconv.Itoa(len(info.Parts)))
 	}
 
 	start, length, partial, ifRangeFailed, rangeErr := objectRange(r, info, span)
@@ -137,6 +137,16 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, bucket, key
 		rangeErr.Write(w, r, reqID)
 		return
 	}
+	if part != nil {
+		// 只有分片请求才回传分片总数：普通 GET 不需要它，
+		// 给所有响应加头部只会增加无谓的字节。
+		h.Set("x-amz-mp-parts-count", strconv.Itoa(len(info.Parts)))
+	}
+
+	setObjectHeaders(h, info)
+	// 覆盖必须在 setObjectHeaders 之后：先写对象自身元数据，再让
+	// 本次请求的 response-* 覆盖它。顺序反了会让覆盖被元数据盖回去。
+	applyResponseOverrides(h, overrides)
 
 	// 状态码在这里就要定下来：校验和是否回传取决于最终是 200 还是 206，
 	// 而头部必须在 WriteHeader 之前写完。
