@@ -123,6 +123,8 @@
 
 `--fsync-policy` 可配置为 `always`（默认，每步 fsync）或 `meta`（仅元数据 fsync，吞吐更高、掉电窗口更大）。这是可靠性与吞吐的显式权衡，默认取可靠性。
 
+**目录 fsync 的错误边界**：`osFS.SyncDir` 只忽略 `EINVAL` / `ENOTSUP`(`EOPNOTSUPP`) / `ENOSYS` —— 这三者表示"该文件系统不支持目录 fsync"这一平台限制，不代表数据有风险。其余错误（`EIO`、`ENOSPC` 等）一律向上传播，写入与删除据此返回失败；吞掉它们等于把"没有落盘"伪装成成功。故障注入测试替换的是 `FileSystem` 接口，覆盖不到这层过滤，因此由 `TestIgnoreUnsupportedDirSync` / `TestOSFSSyncDir` 直接固定边界。
+
 ## 删除路径
 
 ```text
