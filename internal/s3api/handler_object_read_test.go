@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -216,6 +217,93 @@ func TestRangeOnEmptyObject(t *testing.T) {
 	}
 	if got := rec.Header().Get("Content-Range"); got != "bytes */0" {
 		t.Errorf("Content-Range = %q，期望 bytes */0", got)
+	}
+}
+
+// TestRangeErrorDropsObjectHeaders 416/400 是错误响应，不是对象内容。
+//
+// 对象自身带 Content-Encoding: gzip 时，若 416 把它一并回传，
+// Go 客户端与 curl --compressed 会按 gzip 解码 XML 错误体，
+// 客户端看到的是解压失败而不是 InvalidRange —— 错误变得无法诊断。
+func TestRangeErrorDropsObjectHeaders(t *testing.T) {
+	h := objectTestServer(t)
+	const body = "not-really-gzip"
+	if rec := putObject(t, h, "/bkt/encoded.bin", body, func(r *http.Request) {
+		r.Header.Set("Content-Type", "application/octet-stream")
+		r.Header.Set("Content-Encoding", "gzip")
+		r.Header.Set("Content-Disposition", "attachment")
+		r.Header.Set("Cache-Control", "max-age=60")
+		r.Header.Set("x-amz-meta-Owner", "edge-01")
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("写入失败: %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 合法 Range 仍要按对象元数据回传实体头：本切片只清错误响应，
+	// 不能把正常 206 的 Content-Encoding 一起删掉。
+	rec := objectRequest(t, h, http.MethodGet, "/bkt/encoded.bin", func(r *http.Request) {
+		r.Header.Set("Range", "bytes=0-2")
+	})
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("状态码 = %d，期望 206（%s）", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("206 的 Content-Encoding = %q，期望 gzip", got)
+	}
+
+	tests := []struct {
+		name             string
+		target           string
+		rangeHeader      string
+		wantCode         string
+		wantContentRange string
+	}{
+		{
+			name:             "Range 越界",
+			target:           "/bkt/encoded.bin?response-content-type=text%2Fhtml",
+			rangeHeader:      "bytes=9999-",
+			wantCode:         "InvalidRange",
+			wantContentRange: fmt.Sprintf("bytes */%d", len(body)),
+		},
+		{
+			// 非分片对象请求不存在的分片：416 但不构造 Content-Range ——
+			// 没有"可满足的区间"可描述，给了反而误导客户端去改 Range。
+			name:     "分片号不存在",
+			target:   "/bkt/encoded.bin?partNumber=9",
+			wantCode: "InvalidPartNumber",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := objectRequest(t, h, http.MethodGet, tt.target, func(r *http.Request) {
+				if tt.rangeHeader != "" {
+					r.Header.Set("Range", tt.rangeHeader)
+				}
+			})
+			if rec.Code != http.StatusRequestedRangeNotSatisfiable {
+				t.Fatalf("状态码 = %d，期望 416（%s）", rec.Code, rec.Body.String())
+			}
+			if got := decodeError(t, rec).Code; got != tt.wantCode {
+				t.Errorf("错误码 = %q，期望 %q", got, tt.wantCode)
+			}
+			for _, header := range []string{
+				"Content-Encoding", "Content-Disposition", "Content-Language",
+				"Cache-Control", "Expires", "ETag", "Last-Modified",
+				"Accept-Ranges", "x-amz-storage-class", "x-amz-mp-parts-count",
+			} {
+				if got := rec.Header().Get(header); got != "" {
+					t.Errorf("错误响应不应带 %s，实际 %q", header, got)
+				}
+			}
+			if got := rec.Header()["x-amz-meta-owner"]; len(got) != 0 {
+				t.Errorf("错误响应不应带用户元数据，实际 %q", got)
+			}
+			if got := rec.Header().Get("Content-Type"); !strings.Contains(got, "application/xml") {
+				t.Errorf("Content-Type = %q，期望 application/xml", got)
+			}
+			if got := rec.Header().Get("Content-Range"); got != tt.wantContentRange {
+				t.Errorf("Content-Range = %q，期望 %q", got, tt.wantContentRange)
+			}
+		})
 	}
 }
 

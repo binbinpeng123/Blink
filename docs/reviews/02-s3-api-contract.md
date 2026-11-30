@@ -307,6 +307,7 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 
 - 响应头：`Content-Length`、`Content-Type`（默认 `application/octet-stream`）、`ETag`、`Last-Modified`、`Accept-Ranges: bytes`、`x-amz-meta-*`、`x-amz-storage-class`，以及对象上已持久化的标准 HTTP 元数据（`Cache-Control`、`Content-Disposition`、`Content-Encoding`、`Content-Language`、`Expires`，见「对象属性语义」）。
 - **Range**：支持 `bytes=start-end`、`bytes=start-`、`bytes=-suffix`；越界 → `416` 且带 `Content-Range: bytes */<size>`；多区间 → `501`。
+- **错误响应不带对象实体头**：`400`/`416` 只回错误 XML 与 `Content-Range`（仅 `416 InvalidRange`），对象的 `Content-Encoding`、`Content-Disposition`、`Content-Language`、`Cache-Control`、`Expires`、`ETag`、`Last-Modified`、`Accept-Ranges`、`x-amz-storage-class`、`x-amz-meta-*` 一律不出现，`Content-Type` 固定为错误 XML。带 `Content-Encoding: gzip` 的对象回 `416` 时，若把该头一并发出，Go 客户端与 `curl --compressed` 会按 gzip 解码错误体，客户端拿到的是解压失败而不是 `InvalidRange`，错误就无法诊断。`response-*` 覆盖同样只作用于 `200`/`206`/`304`。
 - **条件请求**：`If-Match` 不匹配 → `412`；`If-None-Match` 匹配 → `304`（带 ETag、无体）；`If-Modified-Since` 未修改 → `304`；`If-Unmodified-Since` 已修改 → `412`。`304` 额外回传 `Cache-Control` 与 `Expires`（RFC 7232 要求影响缓存判定的头保持一致）。
 - **If-Range**（配合 `Range` 的续传校验）：值为 ETag 时按**强匹配**比较对象 ETag——弱标签（`W/"..."`）一律不匹配，因为 RFC 9110 §13.1.5 规定 If-Range 只接受强校验；值为 HTTP 日期时，仅当对象未被修改（`Last-Modified <= 该日期`）才匹配。匹配 → 正常 `206`；不匹配或值无法解析 → **忽略 `Range`，返回 `200` 整个对象**（服务端不能对可能已变化的实体做区间覆盖）。
   - 求值的永远是**对象本身**的 ETag/修改时间，与 `If-Match` 等常规条件头彼此独立：If-Range 只在"已经决定要发 206"这一步起作用，`If-None-Match`/`If-Modified-Since` 的 304/412 仍按 RFC 9110 §13.2.2 的优先级先行判定。
@@ -334,7 +335,7 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 
 - 支持的查询参数与覆盖目标：`response-cache-control` → `Cache-Control`、`response-content-disposition` → `Content-Disposition`、`response-content-encoding` → `Content-Encoding`、`response-content-language` → `Content-Language`、`response-content-type` → `Content-Type`、`response-expires` → `Expires`。
 - 仅 `GET` 生效（含 `partNumber` 分片下载）。`HEAD` 携带这些参数时**忽略**：HEAD 没有响应体，覆盖实体头没有意义，S3 也只对 GET 定义该行为。
-- `200`/`206` 覆盖全部六个头；`304` 只覆盖 `Cache-Control` 与 `Expires`——RFC 9110 要求 304 回传会影响缓存判定的头，而 `Content-Type` 等实体头不属于 304。
+- `200`/`206` 覆盖全部六个头；`304` 只覆盖 `Cache-Control` 与 `Expires`——RFC 9110 要求 304 回传会影响缓存判定的头，而 `Content-Type` 等实体头不属于 304。错误响应（`400`/`416`）不应用任何覆盖。
 - 参数存在但值为空时视为**未提供**，保留对象自身元数据：返回空 `Content-Type` 会让部分客户端按未知类型处理甚至触发内容嗅探，与"显式清空"的收益不成比例。
 - 值含控制字符（CR、LF、NUL 及其它 `< 0x20`、除 HTAB 外）→ `400 InvalidArgument`。不静默清洗成空格：客户端会以为覆盖按原值生效。
 - 覆盖只改变本次响应头，不修改持久化元数据，也不影响 `ETag`、`Range`、`Content-Length`、checksum 语义。
