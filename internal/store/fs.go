@@ -6,10 +6,12 @@
 package store
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -99,18 +101,35 @@ func (fsys osFS) Rename(oldpath, newpath string) error {
 }
 
 // SyncDir 对目录 fsync，确保其中的目录项变更落盘。
+//
+// 只忽略"该文件系统不支持目录 fsync"这类平台错误（EINVAL/ENOTSUP/ENOSYS）；
+// 其余错误必须向上传播 —— 03 文档承诺"同步失败时写入/删除返回错误"，
+// 吞掉 EIO/ENOSPC 会把不可持久化伪装成成功。故障注入测试无法发现这一点：
+// 它替换的是 FileSystem 接口，绕过了这里的实现。
 func (fsys osFS) SyncDir(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err := f.Sync(); err != nil {
-		// 部分文件系统不支持目录 fsync（返回 EINVAL/ENOTSUP）。
-		// 这不是数据风险，而是平台限制，因此不向上传播。
+	return ignoreUnsupportedDirSync(f.Sync())
+}
+
+// ignoreUnsupportedDirSync 过滤"平台不支持目录 fsync"的错误。
+//
+// 仅这三类：EINVAL（部分内核/文件系统）、ENOTSUP/EOPNOTSUPP（部分 FUSE
+// 与网络文件系统）、ENOSYS（实现缺失）。它们表示"目录项同步这一操作不可用"，
+// 而不是同步本身失败。
+func ignoreUnsupportedDirSync(err error) error {
+	if err == nil {
 		return nil
 	}
-	return nil
+	if errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.ENOSYS) {
+		return nil
+	}
+	return err
 }
 
 func (osFS) WriteFile(path string, data []byte, perm fs.FileMode) error {
