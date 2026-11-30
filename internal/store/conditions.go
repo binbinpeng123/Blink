@@ -2,8 +2,10 @@ package store
 
 // writeConditions 是写请求需要存储层在 key 锁内判定的前置条件。
 //
-// 零值表示客户端没有提条件。ETag 均已由协议层去掉引号（与可选的 `W/`
-// 前缀），这里只做字符串相等比较 —— 弱比较的语义差异属于 HTTP 层。
+// 零值表示客户端没有提条件。ETag 均已由协议层去掉引号：If-None-Match 的
+// `W/` 前缀也在协议层剥掉（弱比较本来就允许它），If-Match 的弱标签则由
+// 协议层直接判 412 —— RFC 9110 §13.1.1 的强比较下弱标签永不匹配。
+// 因此这里只做字符串相等比较，弱/强语义差异全部留在 HTTP 层。
 type writeConditions struct {
 	// ifNoneMatchAny 对应 `If-None-Match: *`：对象存在则失败。
 	ifNoneMatchAny bool

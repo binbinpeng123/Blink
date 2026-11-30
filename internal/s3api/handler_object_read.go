@@ -432,7 +432,8 @@ func evaluateConditions(r *http.Request, info store.ObjectInfo) (notModified boo
 	ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
 
 	if ifMatch != "" {
-		if !etagListMatches(ifMatch, info.ETag) {
+		// RFC 9110 §13.1.1 要求 If-Match 用强比较：弱标签永不匹配。
+		if !etagListStrongMatches(ifMatch, info.ETag) {
 			return false, s3err.New(s3err.CodePreconditionFailed)
 		}
 	} else if t, ok := parseHTTPTime(r.Header.Get("If-Unmodified-Since")); ok {
@@ -453,23 +454,54 @@ func evaluateConditions(r *http.Request, info store.ObjectInfo) (notModified boo
 	return false, nil
 }
 
-// etagListMatches 判断头部值是否命中给定 ETag。
+// etagListMatches 判断 If-None-Match 这类**弱比较**头部是否命中给定 ETag。
 //
-// 支持 `*`、逗号分隔列表、以及 W/ 弱标签（弱标签在 If-None-Match 下
-// 是允许的）。比较时去掉引号：不同客户端对引号的处理并不一致，
+// RFC 9110 §13.1.2：If-None-Match 用弱比较，带 W/ 的标签与同名强标签等价。
+// 支持 `*`、逗号分隔列表。比较时去掉引号：不同客户端对引号的处理并不一致，
 // 而 ETag 本身是十六进制串，不存在歧义。
 func etagListMatches(header, etag string) bool {
 	if header == "*" {
 		return true
 	}
 	for _, part := range strings.Split(header, ",") {
-		part = strings.TrimSpace(part)
-		part = strings.TrimPrefix(part, "W/")
-		if strings.Trim(part, `"`) == etag {
+		if tok := parseETagPart(part); tok.value != "" && tok.value == etag {
 			return true
 		}
 	}
 	return false
+}
+
+// etagListStrongMatches 判断 If-Match 这类**强比较**头部是否命中给定 ETag。
+//
+// RFC 9110 §13.1.1：强比较要求两边都不是弱标签，因此 W/"x" 永不匹配。
+// 服务端下发的 ETag 恒为强标签，客户端带 W/ 说明它拿的是弱校验器；
+// 若按值放行，"仅当版本未变才写"就退化成了弱保证。
+func etagListStrongMatches(header, etag string) bool {
+	if header == "*" {
+		return true
+	}
+	for _, part := range strings.Split(header, ",") {
+		if tok := parseETagPart(part); tok.value != "" && !tok.weak && tok.value == etag {
+			return true
+		}
+	}
+	return false
+}
+
+// etagPart 是条件头列表里的单个 ETag 元素。
+type etagPart struct {
+	value string // 去掉可选的 W/ 与引号后的值
+	weak  bool   // 是否带 W/ 弱标签前缀
+}
+
+func parseETagPart(raw string) etagPart {
+	raw = strings.TrimSpace(raw)
+	weak := false
+	if strings.HasPrefix(raw, "W/") {
+		weak = true
+		raw = strings.TrimSpace(raw[2:])
+	}
+	return etagPart{value: strings.Trim(raw, `"`), weak: weak}
 }
 
 // parseHTTPTime 解析 HTTP 日期；不合法时 ok=false，调用方据此忽略该条件。

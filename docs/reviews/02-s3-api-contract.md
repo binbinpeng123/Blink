@@ -214,7 +214,7 @@
 - 条件写（在存储层 key 锁内判定，检查与提交之间不插入其他写者）：
   - `If-None-Match: *` 且对象已存在 → `412 PreconditionFailed`。
   - `If-None-Match: "etag"`：当前对象 ETag **等于**给定值 → `412 PreconditionFailed`；不相等或对象不存在 → 放行。服务端按去掉 `W/` 与引号后的值做弱比较。
-  - `If-Match: "etag"`：对象不存在或 ETag 不匹配 → `412 PreconditionFailed`；服务端按去掉 `W/` 与引号后的值比较。
+  - `If-Match: "etag"`：对象不存在或 ETag 不匹配 → `412 PreconditionFailed`；服务端按**强比较**判定（RFC 9110 §13.1.1）：去掉引号后的值必须相等，且带 `W/` 的弱标签永不匹配，直接回 `412` —— 服务端下发的 ETag 恒为强标签，弱标签请求无论对象状态如何都不可能成立。
   - `If-Match: *`：对象不存在 → `412 PreconditionFailed`，仅要求"存在"。
   - 两种条件同时出现时逐个求值，任一不满足即 `412`（宁可少写一次，不能出错放行）。
   - 逗号分隔的多值列表、空 ETag → `400 InvalidArgument`；静默取第一个会把"任一匹配"变成"只认第一个"。
@@ -308,7 +308,7 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 - 响应头：`Content-Length`、`Content-Type`（默认 `application/octet-stream`）、`ETag`、`Last-Modified`、`Accept-Ranges: bytes`、`x-amz-meta-*`、`x-amz-storage-class`，以及对象上已持久化的标准 HTTP 元数据（`Cache-Control`、`Content-Disposition`、`Content-Encoding`、`Content-Language`、`Expires`，见「对象属性语义」）。
 - **Range**：支持 `bytes=start-end`、`bytes=start-`、`bytes=-suffix`；越界 → `416` 且带 `Content-Range: bytes */<size>`；多区间 → `501`。
 - **错误响应不带对象实体头**：`400`/`416` 只回错误 XML 与 `Content-Range`（仅 `416 InvalidRange`），对象的 `Content-Encoding`、`Content-Disposition`、`Content-Language`、`Cache-Control`、`Expires`、`ETag`、`Last-Modified`、`Accept-Ranges`、`x-amz-storage-class`、`x-amz-meta-*` 一律不出现，`Content-Type` 固定为错误 XML。带 `Content-Encoding: gzip` 的对象回 `416` 时，若把该头一并发出，Go 客户端与 `curl --compressed` 会按 gzip 解码错误体，客户端拿到的是解压失败而不是 `InvalidRange`，错误就无法诊断。`response-*` 覆盖同样只作用于 `200`/`206`/`304`。
-- **条件请求**：`If-Match` 不匹配 → `412`；`If-None-Match` 匹配 → `304`（带 ETag、无体）；`If-Modified-Since` 未修改 → `304`；`If-Unmodified-Since` 已修改 → `412`。`304` 额外回传 `Cache-Control` 与 `Expires`（RFC 7232 要求影响缓存判定的头保持一致）。
+- **条件请求**：`If-Match` 不匹配 → `412`；`If-None-Match` 匹配 → `304`（带 ETag、无体）；`If-Modified-Since` 未修改 → `304`；`If-Unmodified-Since` 已修改 → `412`。`If-Match` 按**强比较**判定（RFC 9110 §13.1.1），`W/"..."` 弱标签一律不匹配 → `412`；`If-None-Match` 按**弱比较**（§13.1.2），`W/` 前缀不影响匹配。`304` 额外回传 `Cache-Control` 与 `Expires`（RFC 7232 要求影响缓存判定的头保持一致）。
 - **If-Range**（配合 `Range` 的续传校验）：值为 ETag 时按**强匹配**比较对象 ETag——弱标签（`W/"..."`）一律不匹配，因为 RFC 9110 §13.1.5 规定 If-Range 只接受强校验；值为 HTTP 日期时，仅当对象未被修改（`Last-Modified <= 该日期`）才匹配。匹配 → 正常 `206`；不匹配或值无法解析 → **忽略 `Range`，返回 `200` 整个对象**（服务端不能对可能已变化的实体做区间覆盖）。
   - 求值的永远是**对象本身**的 ETag/修改时间，与 `If-Match` 等常规条件头彼此独立：If-Range 只在"已经决定要发 206"这一步起作用，`If-None-Match`/`If-Modified-Since` 的 304/412 仍按 RFC 9110 §13.2.2 的优先级先行判定。
 - `ChecksumMode: ENABLED` → 必须回传 checksum 头，并同时回传 `x-amz-checksum-type`。
@@ -371,7 +371,7 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 - 源路径格式：`/{srcBucket}/{srcKey}` 或 `{srcBucket}/{srcKey}`，按 URL 路径规则解码；先按**未解码**的路径切分桶与 key，`%2F` 不会被误判为分隔符。
 - 带 `?versionId` → `501 NotImplemented`（无版本控制，不静默忽略）。
 - 元数据指令：`x-amz-metadata-directive` 为空或 `COPY` 时保留源 `Content-Type`、`x-amz-meta-*` 与标准 HTTP 元数据（`Cache-Control` 等）；`REPLACE` 时以请求头为准，**请求里没带的标准 HTTP 元数据会被清空**（而不是沿用源对象），缺省 `Content-Type` 落 `application/octet-stream`；其他值 → `400 InvalidArgument`。`REPLACE` 时请求带上的用户元数据同样受 2 KB 上限约束（超限 → `400 MetadataTooLarge`）；`COPY` 时请求里的 `x-amz-meta-*` 本就**不参与**目标元数据，因此不参与校验——为一份将被丢弃的头报错，会让"复制时顺手带了个无用头"变成无法完成的复制。
-- 源条件：`x-amz-copy-source-if-match` / `if-none-match` / `if-modified-since` / `if-unmodified-since`，不满足 → `412 PreconditionFailed`；源不存在时优先 `404 NoSuchKey`。
+- 源条件：`x-amz-copy-source-if-match` / `if-none-match` / `if-modified-since` / `if-unmodified-since`，不满足 → `412 PreconditionFailed`；源不存在时优先 `404 NoSuchKey`。`if-match` 按强比较（`W/` 弱标签永不匹配），`if-none-match` 按弱比较，语义与 GetObject 同名条件一致。
 - 目标条件：与 PutObject 同一套规则 —— `If-None-Match`（`*` 或单个 ETag）与 `If-Match`（单个 ETag 或 `*`），在存储层目标 key 锁内判定；不满足 → `412 PreconditionFailed`，非法多值 → `400 InvalidArgument`。目标上的墓碑与已过期对象同样视为不存在。
 - 自复制：源与目标相同且 `COPY` → `400 InvalidRequest`；`REPLACE` 允许，用于原地更新元数据。
 - 大小上限：源对象 > 5 GiB → `400 InvalidRequest`。
