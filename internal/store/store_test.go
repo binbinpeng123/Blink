@@ -857,3 +857,40 @@ func TestSafeJoin(t *testing.T) {
 		t.Errorf("safeJoin 应拒绝逃到前缀相似的兄弟目录，实际返回 %q", got)
 	}
 }
+
+// TestOpenRejectsInvalidFormatVersion 锁定格式版本的合法下界。
+//
+// format_version 缺失时 JSON 解出 0，与"别的系统留下的同名文件"无法区分；
+// 放行会在错误的数据目录里创建 buckets/。显式负数同理。
+func TestOpenRejectsInvalidFormatVersion(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"字段缺失", `{}`},
+		{"版本为 0", `{"format_version":0,"created_at":"2026-01-01T00:00:00Z"}`},
+		{"版本为负", `{"format_version":-1,"created_at":"2026-01-01T00:00:00Z"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, metaFileName), []byte(c.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Open(Options{Root: root})
+			if err == nil {
+				t.Fatal("非法格式版本应拒绝打开")
+			}
+			if !errors.Is(err, ErrCorrupt) {
+				t.Errorf("错误类型 = %v，期望 ErrCorrupt", err)
+			}
+			if !strings.Contains(err.Error(), "格式版本") {
+				t.Errorf("错误信息应指明格式版本无效，实际: %v", err)
+			}
+			// 拒绝时不得留下任何新目录。
+			if _, statErr := os.Stat(filepath.Join(root, "buckets")); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("拒绝启动后不应创建 buckets/，stat=%v", statErr)
+			}
+		})
+	}
+}
