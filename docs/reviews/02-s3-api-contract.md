@@ -166,7 +166,7 @@
 | `ServiceUnavailable` | 503 | 集群模式下无法凑齐写/读 quorum，或扣桶时节点不可达（见 08 文档）。**不复用 `SlowDown`**：后者语义是限流 |
 | `InsufficientStorage` | 507 | 磁盘空间不足，写入被拒绝 |
 | `NoSuchCORSConfiguration` | 404 | 桶存在但未配置 CORS |
-| `AccessForbidden` | 403 | CORS 预检被拒（未启用或规则不匹配） |
+| `AccessForbidden` | 403 | CORS 预检被拒（桶不存在、未启用或规则不匹配） |
 | `InternalError` | 500 | 服务端内部错误 |
 
 ## 逐 API 契约要点
@@ -481,7 +481,7 @@ HTTPS 传输下 aws-cli/botocore 不会把对象字节直接作为请求体，�
 **OPTIONS 预检**（在认证**之前**处理，预检请求不带 `Authorization`）：
 
 - 缺 `Origin` → `400 InvalidArgument`（`Insufficient information. Origin request header needed.`）；缺 `Access-Control-Request-Method` → `400 InvalidArgument`。
-- 桶未配置 CORS → `403 AccessForbidden`，消息 `CORSResponse: CORS is not enabled for this bucket.`
+- 桶不存在 或 桶未配置 CORS → `403 AccessForbidden`，消息均为 `CORSResponse: CORS is not enabled for this bucket.`。**两条路径的状态码、错误码、消息必须完全一致**：预检在认证之前处理，响应若有差异，未授权方就能用它枚举桶名。AWS 会额外用 `Bucket not found` 区分两者，这里刻意收紧；桶是否存在由已签名的 `GetBucketCors` / `ListObjects` 等端点回答。
 - 无规则同时匹配 origin + method + 请求头 → `403 AccessForbidden`，消息 `CORSResponse: This CORS request is not allowed.`
 - 匹配成功 → `200` 空体，带 `Access-Control-Allow-Origin`、`Access-Control-Allow-Methods`（该规则声明的全部方法）、`Access-Control-Allow-Headers`（回显请求的头列表）、`Access-Control-Expose-Headers`、`Access-Control-Max-Age`，以及 `Vary: Origin, Access-Control-Request-Headers, Access-Control-Request-Method`。
 - 匹配顺序：按文档书写顺序，取**第一条**全匹配的规则。
