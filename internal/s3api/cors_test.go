@@ -363,12 +363,29 @@ func TestPreflightErrors(t *testing.T) {
 	})
 	t.Run("桶不存在", func(t *testing.T) {
 		h := corsTestServer(t)
-		rec := corsRequest(t, h, http.MethodOptions, "/missing", map[string]string{
+		// 与"桶存在但未配置"逐字段比对：预检免签，只要两条路径的
+		// 状态码或错误码/消息有差异，未授权方就能枚举桶名。
+		unconfigured := corsRequest(t, h, http.MethodOptions, "/bkt", map[string]string{
 			"Origin":                        "http://localhost:5173",
 			"Access-Control-Request-Method": "GET",
 		})
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("状态码 = %d，期望 404", rec.Code)
+		missing := corsRequest(t, h, http.MethodOptions, "/missing", map[string]string{
+			"Origin":                        "http://localhost:5173",
+			"Access-Control-Request-Method": "GET",
+		})
+		if missing.Code != http.StatusForbidden {
+			t.Fatalf("状态码 = %d，期望 403", missing.Code)
+		}
+		if unconfigured.Code != missing.Code {
+			t.Errorf("状态码不一致：未配置 = %d，桶不存在 = %d", unconfigured.Code, missing.Code)
+		}
+		base, got := decodeError(t, unconfigured), decodeError(t, missing)
+		if got.Code != string(s3err.CodeAccessForbidden) {
+			t.Errorf("错误码 = %q，期望 AccessForbidden", got.Code)
+		}
+		if got.Code != base.Code || got.Message != base.Message {
+			t.Errorf("不存在的桶与未配置 CORS 响应不可区分：%q/%q vs %q/%q",
+				got.Code, got.Message, base.Code, base.Message)
 		}
 	})
 }

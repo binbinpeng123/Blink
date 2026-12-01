@@ -33,6 +33,10 @@ const (
 	maxCORSRules = 100
 
 	corsVary = "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"
+
+	// corsNotEnabledMessage 同时用于"桶不存在"与"桶未配置 CORS"两条拒绝路径。
+	// 预检免签，两者的响应若有任何差异，未授权方就能用预检枚举桶名。
+	corsNotEnabledMessage = "CORSResponse: CORS is not enabled for this bucket."
 )
 
 // corsAllowedMethods 是 CORS 规则中允许出现的方法。
@@ -208,10 +212,11 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request, bucket,
 
 	cfg, err := s.store.GetBucketCORS(bucket)
 	switch {
-	case errors.Is(err, store.ErrNoSuchCORSConfiguration):
-		// 桶存在但没配 CORS：与"有配置但规则不匹配"用两条消息，
-		// 让用户一眼分清该去配配置还是该去改规则。
-		s.corsForbidden(w, r, reqID, "CORSResponse: CORS is not enabled for this bucket.")
+	case errors.Is(err, store.ErrNoSuchCORSConfiguration), errors.Is(err, store.ErrBucketNotFound):
+		// 两条路径必须给出完全相同的响应：预检免签，若"桶不存在"回 404
+		// 而"未配置"回 403，任何人都能用预检探测桶名是否存在。桶是否
+		// 存在由已签名的 GetBucketCors / ListObjects 等端点回答。
+		s.corsForbidden(w, r, reqID, corsNotEnabledMessage)
 		return
 	case err != nil:
 		s.writeStoreErr(w, r, reqID, err)
