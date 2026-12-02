@@ -1,0 +1,106 @@
+# CSI 节点驱动：每个节点运行一个实例，把 S3 前缀同步到本地缓存后
+# bind mount 进 Pod。必须 privileged —— bind mount / remount read-only
+# 需要 CAP_SYS_ADMIN；不需要 hostNetwork、不需要挂载宿主根目录。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: blink-csi
+  namespace: blink
+  labels:
+    app.kubernetes.io/name: blink-csi
+    app.kubernetes.io/component: csi-node
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: blink-csi
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: blink-csi
+        app.kubernetes.io/component: csi-node
+    spec:
+      # 节点故障时 Pod 由 DaemonSet 在健康节点重建；不要因为单节点
+      # 不可用而驱逐其它节点上的驱动。
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: blink-csi
+          image: blink:dev
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/blink-csi
+          args:
+            - --endpoint=unix:///var/lib/kubelet/plugins/csi.blink.io/csi.sock
+            - --registration-dir=/var/lib/kubelet/plugins_registry
+            - --cache-dir=/var/lib/blink-csi/cache
+            - --log-level=info
+          env:
+            # 节点 ID 必须稳定且唯一；hostname 在多数 CNI/云环境满足，
+            # 多网卡或定制 hostname 时改为 --node-id 显式指定。
+            - name: BLINK_CSI_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            # 兜底凭据。推荐用 Secret 注入；留空时完全依赖卷 secrets。
+            - name: BLINK_CSI_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: blink-csi-credentials
+                  key: accessKeyID
+                  optional: true
+            - name: BLINK_CSI_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: blink-csi-credentials
+                  key: secretAccessKey
+                  optional: true
+          securityContext:
+            # 需要 root + CAP_SYS_ADMIN 执行 mount(2)；这是节点插件的最低要求。
+            runAsUser: 0
+            privileged: true
+            readOnlyRootFilesystem: true
+          # 驱动监听 Unix socket，没有可用的 HTTP 探针。kubelet 在挂载时
+          # 会以 2 分钟超时调用 NodePublishVolume；此处只做进程存活兜底。
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /var/lib/kubelet/plugins/csi.blink.io
+            - name: registration-dir
+              mountPath: /var/lib/kubelet/plugins_registry
+            # Bidirectional：驱动在容器内创建的 bind mount 需要传播到
+            # 宿主，kubelet 才能把同一挂载点暴露给 Pod。
+            - name: kubelet-dir
+              mountPath: /var/lib/kubelet
+              mountPropagation: Bidirectional
+            # 缓存放在宿主目录，容器重建后仍可增量续传。
+            - name: cache-dir
+              mountPath: /var/lib/blink-csi
+            # scratch 镜像不含 CA。endpoint 为 https 时必须挂宿主 CA，
+            # 否则 TLS 校验失败；纯 http 端点可移除该挂载。
+            - name: host-ca
+              mountPath: /etc/ssl/certs
+              readOnly: true
+      volumes:
+        - name: plugin-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/csi.blink.io
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: DirectoryOrCreate
+        - name: kubelet-dir
+          hostPath:
+            path: /var/lib/kubelet
+            type: Directory
+        - name: cache-dir
+          hostPath:
+            path: /var/lib/blink-csi
+            type: DirectoryOrCreate
+        - name: host-ca
+          hostPath:
+            path: /etc/ssl/certs
+            type: DirectoryOrCreate

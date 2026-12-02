@@ -1,0 +1,33 @@
+# 示例：inline ephemeral CSI 卷（K8s 1.24+ 的 csi 卷类型）。
+#
+# kubelet 会以 volumeHandle 绑定 Pod UID + 卷名，Pod 重启后重新同步；
+# 同一个 S3 前缀在节点上只会保存一份缓存。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: blink-csi-demo
+  namespace: blink
+spec:
+  restartPolicy: Never
+  containers:
+    - name: reader
+      image: busybox:1.36
+      command: ["/bin/sh", "-c", "ls -l /models && cat /models/README.md 2>/dev/null || true; sleep 3600"]
+      volumeMounts:
+        - name: models
+          mountPath: /models
+          readOnly: true
+  volumes:
+    - name: models
+      csi:
+        driver: csi.blink.io
+        # 驱动只支持只读挂载：缺少该字段会被 NodePublishVolume 拒绝。
+        readOnly: true
+        # 静态凭据通过 Secret 传递，键名固定为 accessKeyID / secretAccessKey。
+        nodePublishSecretRef:
+          name: blink-csi-s3
+        volumeAttributes:
+          endpoint: http://blink.blink.svc.cluster.local:9000
+          bucket: models
+          prefix: llama/
+          region: us-east-1

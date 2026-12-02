@@ -1,0 +1,20 @@
+# CSI 驱动声明。CSIDriver 是集群级对象，不随命名空间删除而回收。
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.blink.io
+spec:
+  # 无 Controller 组件：卷由各节点的 DaemonSet 本地缓存并 bind mount，
+  # kubelet 直接调用 NodePublishVolume，因此不需要 attach/detach。
+  attachRequired: false
+  # 把 Pod 元数据注入 volumeAttributes，便于按 Pod 区分缓存（当前驱动
+  # 只读取 endpoint/bucket/prefix/region，注入项保留给后续策略使用）。
+  podInfoOnMount: true
+  # 同时支持 inline ephemeral 卷与静态 PV。
+  volumeLifecycleModes:
+    - Ephemeral
+    - Persistent
+  # 驱动不实现 CreateVolume/DeleteVolume，也不上报容量。
+  storageCapacity: false
+  # 卷只读且由 root 挂载，不向 Pod 应用 fsGroup 变更。
+  fsGroupPolicy: None
