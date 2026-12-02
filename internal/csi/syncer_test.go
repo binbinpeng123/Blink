@@ -68,6 +68,11 @@ func testSpec(t *testing.T, srv *httptest.Server) VolumeSpec {
 	}
 }
 
+// metaDirFor 返回卷对应的元数据目录：锁与 manifest 都在卷目录之外。
+func metaDirFor(cacheDir string, spec VolumeSpec) string {
+	return filepath.Join(cacheDir, metaDirName, spec.cacheKey())
+}
+
 func readFile(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -98,7 +103,7 @@ func TestSyncDownloadsAndSkips(t *testing.T) {
 	if got := readFile(t, filepath.Join(dir, "nested/b.bin")); got != "world!" {
 		t.Errorf("b.bin = %q", got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, manifestName)); err != nil {
+	if _, err := os.Stat(filepath.Join(metaDirFor(s.CacheDir, spec), manifestName)); err != nil {
 		t.Fatalf("manifest 未落盘: %v", err)
 	}
 
@@ -215,11 +220,12 @@ func TestSyncRecoversFromCorruptManifest(t *testing.T) {
 
 	s := &Syncer{CacheDir: t.TempDir(), Logger: quietLogger()}
 	spec := testSpec(t, srv)
-	dir, _, err := s.Sync(context.Background(), spec)
+	_, _, err := s.Sync(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, manifestName), []byte("{not json"), 0o644); err != nil {
+	metaDir := metaDirFor(s.CacheDir, spec)
+	if err := os.WriteFile(filepath.Join(metaDir, manifestName), []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, stats, err := s.Sync(context.Background(), spec)
@@ -229,7 +235,7 @@ func TestSyncRecoversFromCorruptManifest(t *testing.T) {
 	if stats.Downloaded != 1 {
 		t.Fatalf("损坏 manifest 应触发重下: %+v", stats)
 	}
-	if _, err := os.Stat(filepath.Join(dir, manifestName+".bad")); err != nil {
+	if _, err := os.Stat(filepath.Join(metaDir, manifestName+".bad")); err != nil {
 		t.Errorf("损坏 manifest 未留证: %v", err)
 	}
 }
@@ -253,6 +259,136 @@ func TestSyncRejectsBadSpecWithoutNetwork(t *testing.T) {
 				t.Fatalf("code = %d, err = %v", code, err)
 			}
 		})
+	}
+}
+
+func TestSyncCacheLayoutIsPodReadable(t *testing.T) {
+	srv, st := newTestS3(t)
+	putObject(t, st, "llama/a.txt", "hello")
+	putObject(t, st, "llama/nested/deep/b.bin", "world!")
+
+	cacheDir := t.TempDir()
+	s := &Syncer{CacheDir: cacheDir, Logger: quietLogger()}
+	spec := testSpec(t, srv)
+	dir, _, err := s.Sync(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 缓存卷必须能被非 root UID 的 Pod 遍历：目录 other 位需含 r+x。
+	dirs := []string{dir, filepath.Join(dir, "nested"), filepath.Join(dir, "nested", "deep")}
+	for _, p := range dirs {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o005 != 0o005 {
+			t.Errorf("%s 权限 = %04o，other 缺少 r+x", p, perm)
+		}
+	}
+	fi, err := os.Stat(filepath.Join(dir, "nested", "deep", "b.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm&0o004 == 0 {
+		t.Errorf("对象文件权限 = %04o，other 不可读", perm)
+	}
+
+	// 锁与 manifest 属于节点内部状态，不得出现在 Pod 的挂载视图里。
+	for _, name := range []string{manifestName, lockName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("卷目录内不应出现 %s（err=%v）", name, err)
+		}
+	}
+	metaDir := metaDirFor(cacheDir, spec)
+	for _, name := range []string{manifestName, lockName} {
+		if _, err := os.Stat(filepath.Join(metaDir, name)); err != nil {
+			t.Errorf("元数据目录缺少 %s: %v", name, err)
+		}
+	}
+}
+
+func TestSyncMigratesLegacyLayout(t *testing.T) {
+	srv, st := newTestS3(t)
+	putObject(t, st, "llama/a.txt", "hello")
+	putObject(t, st, "llama/nested/b.bin", "world!")
+
+	cacheDir := t.TempDir()
+	s := &Syncer{CacheDir: cacheDir, Logger: quietLogger()}
+	spec := testSpec(t, srv)
+	dir, _, err := s.Sync(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 还原旧版布局：manifest 与 .lock 在卷目录内，目录 0750、文件受 umask 影响。
+	metaDir := metaDirFor(cacheDir, spec)
+	if err := os.Rename(filepath.Join(metaDir, manifestName), filepath.Join(dir, manifestName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(metaDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, lockName), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(dir, "nested")
+	file := filepath.Join(nested, "b.bin")
+	for p, mode := range map[string]os.FileMode{dir: 0o750, nested: 0o750, file: 0o600} {
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, stats, err := s.Sync(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Skipped != 2 || stats.Downloaded != 0 {
+		t.Fatalf("manifest 应被迁移复用: %+v", stats)
+	}
+	if _, err := os.Stat(filepath.Join(dir, manifestName)); !os.IsNotExist(err) {
+		t.Errorf("旧版 manifest 应被移出卷目录（err=%v）", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, lockName)); !os.IsNotExist(err) {
+		t.Errorf("旧版 .lock 应被删除（err=%v）", err)
+	}
+	if _, err := os.Stat(filepath.Join(metaDir, manifestName)); err != nil {
+		t.Errorf("manifest 未迁移到元数据目录: %v", err)
+	}
+	for p, want := range map[string]os.FileMode{dir: 0o755, nested: 0o755, file: 0o644} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != want {
+			t.Errorf("%s 权限 = %04o，期望 %04o", p, perm, want)
+		}
+	}
+}
+
+func TestMkdirAllReadable(t *testing.T) {
+	base := t.TempDir()
+	deep := filepath.Join(base, "a", "b")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mkdirAllReadable(base, deep); err != nil {
+		t.Fatal(err)
+	}
+	// 已存在目录同样被修正为 0755，避免历史缓存或 umask 留下不可遍历目录。
+	for _, p := range []string{filepath.Join(base, "a"), deep} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o755 {
+			t.Errorf("%s 权限 = %04o，期望 0755", p, perm)
+		}
+	}
+
+	if err := mkdirAllReadable(base, filepath.Join(base, "..", "escape")); err == nil {
+		t.Fatal("应拒绝卷根之外的路径")
 	}
 }
 

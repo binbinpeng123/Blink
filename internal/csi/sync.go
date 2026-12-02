@@ -55,6 +55,7 @@ type Syncer struct {
 const (
 	manifestName = ".manifest.json"
 	lockName     = ".lock"
+	metaDirName  = ".meta"
 	flushEvery   = 64
 	flushEveryD  = 5 * time.Second
 )
@@ -81,25 +82,53 @@ func (s *Syncer) Sync(ctx context.Context, spec VolumeSpec) (string, SyncStats, 
 	}
 	key := spec.cacheKey()
 	dir := filepath.Join(s.CacheDir, key)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	// 旧版缓存根为 0750 且元数据在卷内；据此判断是否需要一次性迁移。
+	needNormalize := false
+	if fi, err := os.Stat(dir); err == nil && fi.Mode().Perm() != 0o755 {
+		needNormalize = true
+	}
+	// 0755：挂载卷由不同 UID 的 Pod 共享读取，目录必须可被非 root 遍历。
+	// 数据本身是只读副本，节点上的可读性由该模式决定。
+	// 显式 Chmod 以绕过进程 umask（守护进程可能继承 077）。
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", stats, statusf(codeResourceExhausted, "创建缓存目录失败: %v", err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		return "", stats, statusf(codeResourceExhausted, "修正缓存目录权限失败: %v", err)
+	}
+	// 锁与 manifest 放在卷目录之外，避免它们出现在 Pod 的挂载视图里。
+	metaDir := filepath.Join(s.CacheDir, metaDirName, key)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		return "", stats, statusf(codeResourceExhausted, "创建元数据目录失败: %v", err)
 	}
 
 	unlockProcess := processLock(dir)
 	defer unlockProcess()
 
-	unlock, err := lockDir(dir)
+	unlock, err := lockDir(metaDir)
 	if err != nil {
 		return "", stats, statusf(codeInternal, "锁定缓存目录失败: %v", err)
 	}
 	defer unlock()
 
-	man := s.loadManifest(dir)
+	if migrated, err := migrateLegacyMeta(dir, metaDir); err != nil {
+		return "", stats, statusf(codeResourceExhausted, "迁移旧版缓存元数据失败: %v", err)
+	} else if migrated {
+		needNormalize = true
+	}
+	if needNormalize {
+		// 旧版缓存可能用了 0750 目录或受 umask 影响的文件权限，一次性修正。
+		if err := ensureReadableTree(dir); err != nil {
+			return "", stats, statusf(codeResourceExhausted, "修正缓存权限失败: %v", err)
+		}
+	}
+
+	man := s.loadManifest(metaDir)
 	dirty := false
 	lastFlush := s.now()
 	defer func() {
 		if dirty {
-			if err := man.save(dir); err != nil {
+			if err := man.save(metaDir); err != nil {
 				s.log().Warn("csi_manifest_save_failed", slog.String("error", err.Error()))
 			}
 		}
@@ -141,7 +170,7 @@ func (s *Syncer) Sync(ctx context.Context, spec VolumeSpec) (string, SyncStats, 
 			man.Objects[rel] = manifestEntry{Size: obj.Size, ETag: etag}
 			dirty = true
 			if stats.Downloaded%flushEvery == 0 || s.now().Sub(lastFlush) >= flushEveryD {
-				if err := man.save(dir); err != nil {
+				if err := man.save(metaDir); err != nil {
 					return "", stats, statusf(codeResourceExhausted, "写入 manifest 失败: %v", err)
 				}
 				dirty = false
@@ -159,7 +188,7 @@ func (s *Syncer) Sync(ctx context.Context, spec VolumeSpec) (string, SyncStats, 
 	}
 
 	if dirty {
-		if err := man.save(dir); err != nil {
+		if err := man.save(metaDir); err != nil {
 			return "", stats, statusf(codeResourceExhausted, "写入 manifest 失败: %v", err)
 		}
 	}
@@ -292,7 +321,7 @@ func (s *Syncer) listPage(ctx context.Context, spec VolumeSpec, token string) (*
 
 func (s *Syncer) download(ctx context.Context, spec VolumeSpec, dir, key, rel string, size int64) (int64, error) {
 	dst := filepath.Join(dir, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+	if err := mkdirAllReadable(dir, filepath.Dir(dst)); err != nil {
 		return 0, statusf(codeResourceExhausted, "创建目录失败: %v", err)
 	}
 	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -327,6 +356,10 @@ func (s *Syncer) download(ctx context.Context, spec VolumeSpec, dir, key, rel st
 	cleanup := func() {
 		_ = f.Close()
 		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		cleanup()
+		return 0, statusf(codeResourceExhausted, "修正对象文件权限失败: %v", err)
 	}
 	reader := io.Reader(resp.Body)
 	if size >= 0 {
@@ -502,6 +535,77 @@ func syncDir(dir string) error {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+// migrateLegacyMeta 把旧版放在卷目录内的 manifest 迁到元数据目录，并删除
+// 会出现在 Pod 挂载视图中的内部文件；返回是否检测到旧版布局。
+func migrateLegacyMeta(dir, metaDir string) (bool, error) {
+	legacy := false
+	legacyManifest := filepath.Join(dir, manifestName)
+	if _, err := os.Lstat(legacyManifest); err == nil {
+		legacy = true
+		if _, err := os.Stat(filepath.Join(metaDir, manifestName)); errors.Is(err, os.ErrNotExist) {
+			if err := os.Rename(legacyManifest, filepath.Join(metaDir, manifestName)); err != nil {
+				return legacy, err
+			}
+		} else if err := os.Remove(legacyManifest); err != nil {
+			return legacy, err
+		}
+	}
+	for _, name := range []string{lockName, manifestName + ".bad", manifestName + ".tmp"} {
+		p := filepath.Join(dir, name)
+		if _, err := os.Lstat(p); err == nil {
+			legacy = true
+			if err := os.Remove(p); err != nil {
+				return legacy, err
+			}
+		}
+	}
+	return legacy, nil
+}
+
+// ensureReadableTree 修正历史缓存的权限（旧版目录 0750、文件受 umask 影响），
+// 保证非 root Pod 可读。已符合权限的节点不再执行，避免每次挂载遍历缓存。
+func ensureReadableTree(root string) error {
+	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		want := os.FileMode(0o644)
+		if d.IsDir() {
+			want = 0o755
+		} else if !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if fi.Mode().Perm() == want {
+			return nil
+		}
+		return os.Chmod(path, want)
+	})
+}
+
+// mkdirAllReadable 创建卷内目录并强制 0755，绕过进程 umask。
+// 从 path 逐级 Chmod 到卷根 base，保证深层目录也可被非 root Pod 遍历。
+func mkdirAllReadable(base, path string) error {
+	rel, err := filepath.Rel(base, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("目录 %q 不在卷根 %q 内", path, base)
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return err
+	}
+	for p := path; ; p = filepath.Dir(p) {
+		if err := os.Chmod(p, 0o755); err != nil {
+			return err
+		}
+		if p == base {
+			return nil
+		}
+	}
 }
 
 // 进程内按卷串行化；跨进程由 lockDir 的文件锁兜底。

@@ -22,7 +22,7 @@
 │   ▼                                                          │
 │ blink-csi ──(presigned GET)──► Blink S3 endpoint              │
 │   │                                                          │
-│   ├─ 同步到 cache/<volumeKey>/                                │
+│   ├─ 同步到 cache/<volumeKey>/（锁与 manifest 在 cache/.meta/）      │
 │   └─ bind mount (ro) ──► /var/lib/kubelet/pods/.../mount      │
 │                                                              │
 │ 容器 ──► 只读目录（模型/数据集）                                │
@@ -77,8 +77,8 @@ NodePublishVolume
   ├─ 校验 readonly=true（否则 FAILED_PRECONDITION）
   ├─ 校验 mount capability（block → INVALID_ARGUMENT）
   ├─ 计算 volumeKey = sha256(endpoint|bucket|prefix|accessKeyID)[:16]
-  ├─ 取得进程内互斥 + <cacheDir>/<volumeKey>/.lock 文件锁
-  ├─ 增量同步（可被 ctx 取消；manifest 周期性落盘）
+  ├─ 取得进程内互斥 + <cacheDir>/.meta/<volumeKey>/.lock 文件锁
+  ├─ 增量同步（可被 ctx 取消；manifest 周期性落盘到 .meta/<volumeKey>/）
   ├─ bind mount <cacheDir>/<volumeKey> → target，并 remount 只读
   └─ 返回 OK
 
@@ -88,6 +88,7 @@ NodeUnpublishVolume
   └─ 保留缓存（下次挂载可复用）
 
 NodeGetVolumeStats
+  ├─ target 不是挂载点 → NOT_FOUND
   └─ statfs(target) → total/used/available（BYTES）
 ```
 
@@ -99,13 +100,18 @@ NodeGetVolumeStats
 
 ```text
 <cacheDir>/
-  <volumeKey>/
-    .lock                    # flock，串行化同卷同步
-    .manifest.json           # relpath → {size, etag}
-    <relpath>                # 已下载对象
-    .tmp-<sha256(relpath)>   # 下载中的临时文件，成功后 rename
+  <volumeKey>/                 # 挂载给 Pod 的卷根，权限 0755
+    <relpath>                  # 已下载对象，权限 0644
+    .tmp-<sha256(relpath)>     # 下载中的临时文件，成功后 rename
+  .meta/
+    <volumeKey>/
+      .lock                    # flock，串行化同卷同步
+      .manifest.json           # relpath → {size, etag}
 ```
 
+- **元数据隔离**：锁与 manifest 放在 `<cacheDir>/.meta/<volumeKey>/`，不在卷目录内，Pod 的挂载视图不会看到驱动内部文件。
+- **升级兼容**：首次以新版本同步旧缓存时，卷目录内的旧 manifest 被迁入 `.meta`，历史目录/文件权限一次性修正为 `0755/0644`，已下载对象无需重下。
+- **非 root 可读**：卷根与所有下级目录强制 `0755`、对象文件强制 `0644`，并以显式 `Chmod` 绕过进程 umask。Pod 使用任意 UID 均可遍历和读取；写权限不提供（挂载层只读）。
 - **原子性**：先写 `.tmp-*`，`fsync` 后 rename 到目标，再 `fsync` 目录；崩溃只会留下 `.tmp-*` 孤儿，不会被 manifest 引用。
 - **增量判定**：manifest 中 `size` 与 ETag 均一致才跳过；缺失或不一致则重新下载。manifest 每 64 个对象或 5 秒落盘一次，最后一次必须落盘。崩溃发生在落盘窗口内的对象会被重下，不影响正确性。
 - **路径安全**：对象 key 按 `/` 切分后，任一段为空、`.`、`..`，或以 `/` 开头，直接拒绝该对象并让整个挂载失败（`INVALID_ARGUMENT`），避免 key 穿越缓存根或挂载点。
@@ -117,7 +123,7 @@ NodeGetVolumeStats
 | --- | --- | --- |
 | 请求字段缺失 / 非法（含路径穿越） | `INVALID_ARGUMENT` (3) | 不重试 |
 | `readonly` 不是 true；平台不支持挂载 | `FAILED_PRECONDITION` (9) | kubelet 报错终止 |
-| S3 返回 404（桶/对象消失） | `NOT_FOUND` (5) | 不重试 |
+| S3 返回 404（桶/对象消失）；`NodeGetVolumeStats` 的路径未挂载 | `NOT_FOUND` (5) | 不重试 |
 | S3 认证失败（401/403） | `PERMISSION_DENIED` (7) | 不重试 |
 | S3 5xx / 网络错误 | `UNAVAILABLE` (14) | kubelet 重试 |
 | 本地磁盘满 | `RESOURCE_EXHAUSTED` (8) | 需人工清理 |
@@ -133,6 +139,8 @@ kubectl create --dry-run=client -f deploy/k8s/csi/
 ```
 
 **安全边界**：CSI 驱动是特权 DaemonSet，可影响节点文件系统；只能部署在受信任的集群。S3 凭据经 `Secret` 传给 kubelet 再传给驱动，不写入镜像或 ConfigMap。镜像为 `scratch`，**HTTPS endpoint 需要把宿主 CA 目录挂进容器**（见 DaemonSet 注释），否则 HTTPS 握手失败。
+
+**非 root Pod 与 fsGroup**：卷内文件属主为 root（驱动以 root 运行），读权限由 `0755/0644` 提供，Pod 无需匹配属主。`fsGroup` 会触发 kubelet 对卷递归 chown，而卷是只读 bind mount，预期返回 `EROFS`；因此示例清单不设置 `fsGroup`。该限制来自挂载语义推断，**真实 kubelet 行为未验证**。
 
 ## 明确不支持
 
@@ -154,6 +162,12 @@ kubectl create --dry-run=client -f deploy/k8s/csi/
 | 增量跳过 / 中断续传 / 路径穿越 | 已通过（`TestSyncRedownloadsOnETagChange` / `TestSyncResumesAfterCancellation` / `TestSyncRejectsTraversalKey`） |
 | `GOOS=linux go build ./...` 交叉编译 | 已通过（linux/amd64） |
 | CSI 清单客户端校验 | 已通过（`kubectl create --dry-run=client`，未创建对象） |
+| 特权容器内完整挂载链路（Docker `--privileged`，真实 Linux 内核） | 已通过：publish/republish/unpublish、只读 EROFS、mountinfo `ro`、stats、并发第二 target、同尺寸与尺寸变化更新、缓存自愈、特殊 key、幂等 |
+| 进程重启后 manifest 复用 | 已通过：重启后 `csi_sync_done skipped>0 downloaded` 仅变化对象 |
+| 非 root 读取挂载卷 | 已通过（特权容器内以 `nobody` 读取对象与嵌套目录；非真实 Pod） |
+| 未挂载路径 `NodeGetVolumeStats` | 已通过：返回 `NOT_FOUND`（`mount_linux_test.go` + 容器验证） |
+| 卷目录不暴露 `.lock` / `.manifest.json` | 已通过（单测 + 容器内挂载视图检查） |
 | 真实 K8s / K3s 上 kubelet 挂载 | **未执行**（无隔离集群） |
-| 真实节点特权 bind mount | **未执行**（开发机 Darwin） |
+| 真实节点特权 bind mount（非容器） | **未执行**（开发机 Darwin，仅特权容器内验证） |
+| `fsGroup` 与只读挂载的交互 | **未验证** |
 | 大规模前缀首挂耗时与超时重试 | **未验证** |
