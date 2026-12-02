@@ -35,9 +35,14 @@ help: ## 显示可用目标
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: build
-build: ## 构建二进制到 bin/blink（含版本注入）
+build: build-csi ## 构建二进制到 bin/blink 与 bin/blink-csi（含版本注入）
 	@mkdir -p $(BIN_DIR)
 	$(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) $(CMD)
+
+.PHONY: build-csi
+build-csi: ## 构建 CSI 节点驱动到 bin/blink-csi
+	@mkdir -p $(BIN_DIR)
+	$(GO) build $(GOFLAGS) -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY)-csi ./cmd/blink-csi
 
 .PHONY: run
 run: ## 本地运行（需要 BLINK_ACCESS_KEY / BLINK_SECRET_KEY 环境变量）
@@ -102,6 +107,10 @@ image-run: ## 前台运行镜像；凭据从当前环境变量传入
 .PHONY: k8s-dry-run
 k8s-dry-run: ## 客户端校验 K8s 清单（不连接集群、不创建任何对象）
 	kubectl apply --dry-run=client -f deploy/k8s/
+
+.PHONY: k8s-csi-dry-run
+k8s-csi-dry-run: ## 客户端校验 CSI 清单（不创建任何对象）
+	kubectl create --dry-run=client -f deploy/k8s/csi/
 
 .PHONY: clean
 clean: ## 清理构建与测试产物

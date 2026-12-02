@@ -169,6 +169,25 @@ env:
 - 顺序：StatefulSet 单副本滚动升级先终止旧 Pod；SIGTERM 后进程最多等待 10 s 完成在途请求，`terminationGracePeriodSeconds: 30` 留有余量。
 - **降级保护**：数据目录中的格式版本若高于当前二进制，启动直接拒绝，避免旧版本写坏新格式数据。
 
+## CSI 节点驱动（v0.6.0 切片）
+
+为边端推理提供"把 S3 前缀挂成 Pod 只读目录"的能力，完整设计见
+[CSI 节点驱动设计](../design/csi-driver.md)。
+
+| 项 | 约定 |
+| --- | --- |
+| 范围 | Node 服务 + 自带 `plugins_registry` 注册；**无 Controller**、无动态 Provisioning、无快照/扩容 |
+| 卷模式 | inline ephemeral 与静态 PV（`volumeLifecycleModes: [Ephemeral, Persistent]`、`attachRequired: false`） |
+| 数据路径 | S3 前缀 → 节点本地缓存 → bind mount（只读）；**不提供写回、FUSE、POSIX 语义** |
+| 凭据 | `secrets`（inline）或 `nodePublishSecretRef`（PV），不写入镜像/ConfigMap；环境变量仅作兜底 |
+| 平台 | mount 实现仅 Linux；非 Linux 返回 `FAILED_PRECONDITION` |
+| 清单 | `deploy/k8s/csi/`（CSIDriver、特权 DaemonSet、示例） |
+| 缓存回收 | NodeUnpublish 保留缓存；由运维清理 hostPath，驱动不自动删除 |
+
+首次挂载大前缀可能超过 kubelet 的 2 分钟调用超时，同步按 `size + ETag` 增量续传，
+kubelet 重试后收敛。**真实集群挂载、特权 bind mount 与大规模前缀首挂均未验证**，
+验收状态回填在 `docs/design/csi-driver.md`，不得声称已通过。
+
 ## 验收状态（不得省略）
 
 | 项 | 状态 |

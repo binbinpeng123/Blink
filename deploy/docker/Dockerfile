@@ -2,6 +2,11 @@
 #
 # Blink 运行镜像：多阶段构建，最终层是 scratch。
 #
+# 镜像内提供两个静态二进制：
+#   - /usr/local/bin/blink      S3 服务
+#   - /usr/local/bin/blink-csi  CSI 节点驱动（DaemonSet 通过 command 选择）
+#
+#
 # 选 scratch 而不是 alpine/distroless 的理由：服务是纯静态二进制，
 # 运行期不需要 shell、CA 包或时区库；镜像里少一个包，边端就少一份
 # 需要打补丁的攻击面。代价是容器内无法 `kubectl exec -- sh` 排查，
@@ -40,6 +45,14 @@ RUN go build -trimpath -tags netgo,osusergo \
 	  -X github.com/binbinpeng123/Blink/internal/buildinfo.BuildTime=${BUILD_TIME}" \
 	-o /out/blink ./cmd/blink
 
+# CSI 节点驱动与 S3 服务共用一份版本注入参数。
+RUN go build -trimpath -tags netgo,osusergo \
+	-ldflags "-s -w \
+	  -X github.com/binbinpeng123/Blink/internal/buildinfo.Version=${VERSION} \
+	  -X github.com/binbinpeng123/Blink/internal/buildinfo.Commit=${COMMIT} \
+	  -X github.com/binbinpeng123/Blink/internal/buildinfo.BuildTime=${BUILD_TIME}" \
+	-o /out/blink-csi ./cmd/blink-csi
+
 # 预先创建数据目录并以运行用户持有：没有挂载卷时服务也能以非 root 启动，
 # 有命名卷时容器引擎会用该目录的属主初始化空卷。
 RUN mkdir -p /out/var/lib/blink
@@ -47,6 +60,7 @@ RUN mkdir -p /out/var/lib/blink
 FROM scratch
 
 COPY --from=build /out/blink /usr/local/bin/blink
+COPY --from=build /out/blink-csi /usr/local/bin/blink-csi
 COPY --from=build --chown=65532:65532 /out/var/lib/blink /var/lib/blink
 
 # 必须监听所有地址：容器内 127.0.0.1 不会被端口映射或 Service 转发到。

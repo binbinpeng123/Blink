@@ -1,0 +1,62 @@
+# 示例：静态 PV/PVC。驱动不实现动态 Provisioning（没有 Controller），
+# 因此 PV 必须手写；多个 Pod 可通过 ReadOnlyMany 共享同一前缀。
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: blink-models-llama
+spec:
+  capacity:
+    storage: 10Gi # 仅占位：驱动不感知容量，NodeGetVolumeStats 返回本地文件系统
+  accessModes:
+    - ReadOnlyMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  csi:
+    driver: csi.blink.io
+    # 同一组 volumeAttributes 会映射到节点上的同一份缓存。
+    volumeHandle: models-llama-v1
+    readOnly: true
+    volumeAttributes:
+      endpoint: http://blink.blink.svc.cluster.local:9000
+      bucket: models
+      prefix: llama/
+      region: us-east-1
+    # 静态 PV 也通过 nodePublishSecretRef 传凭据；Secret 必须与 Pod 同命名空间。
+    nodePublishSecretRef:
+      name: blink-csi-s3
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: blink-models-llama
+  namespace: blink
+spec:
+  accessModes:
+    - ReadOnlyMany
+  storageClassName: ""
+  volumeName: blink-models-llama
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: blink-csi-pv-demo
+  namespace: blink
+spec:
+  restartPolicy: Never
+  containers:
+    - name: reader
+      image: busybox:1.36
+      command: ["/bin/sh", "-c", "find /models -maxdepth 2 -type f | head; sleep 3600"]
+      volumeMounts:
+        - name: models
+          mountPath: /models
+          readOnly: true
+  volumes:
+    - name: models
+      persistentVolumeClaim:
+        claimName: blink-models-llama
+        readOnly: true
