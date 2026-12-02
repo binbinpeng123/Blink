@@ -185,8 +185,9 @@ env:
 | 缓存回收 | NodeUnpublish 保留缓存；由运维清理 hostPath，驱动不自动删除 |
 
 首次挂载大前缀可能超过 kubelet 的 2 分钟调用超时，同步按 `size + ETag` 增量续传，
-kubelet 重试后收敛。**真实集群挂载、特权 bind mount 与大规模前缀首挂均未验证**，
-验收状态回填在 `docs/design/csi-driver.md`，不得声称已通过。
+kubelet 重试后收敛。特权容器（Docker `--privileged`）内已验证 Linux 挂载全链路、
+非 root 读取与进程重启后续用；**真实集群 kubelet 挂载、非容器节点特权 bind mount
+与大规模前缀首挂均未验证**，验收状态回填在 `docs/design/csi-driver.md`，不得声称已通过。
 
 ## 验收状态（不得省略）
 

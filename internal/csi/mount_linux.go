@@ -51,6 +51,14 @@ func (LinuxMounter) Unmount(target string) error {
 }
 
 func (LinuxMounter) Stats(path string) (total, used, available uint64, err error) {
+	// CSI 规范要求：volume_path 未挂载时返回 NOT_FOUND，而不是对任意路径 statfs。
+	mounted, err := isMountPoint(path)
+	if err != nil {
+		return 0, 0, 0, statusf(codeInternal, "读取 mountinfo 失败: %v", err)
+	}
+	if !mounted {
+		return 0, 0, 0, statusf(codeNotFound, "路径不是挂载点: %s", path)
+	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, 0, 0, statusf(codeInternal, "statfs 失败: %v", err)
