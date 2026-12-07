@@ -2,7 +2,7 @@
 
 本文件记录 Blink 在开发过程中**刻意接受或无法验证**的限制。目的是避免把未验证的能力描述成已交付功能。每条限制都注明来源（设计决策或环境约束）与当前状态。
 
-最后更新：2026-11-25
+最后更新：2026-12-07
 
 ## 环境约束导致的未验证项
 
@@ -20,6 +20,7 @@
 | **签名分块（`STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]`）未用真实客户端验证** | aws-cli 2.36.2 在 HTTPS 下实测只发送未签名流式载荷（`STREAMING-UNSIGNED-PAYLOAD-TRAILER`） | 签名分块已实现，覆盖两层测试：独立的签名向量单测（含 trailer 签名），以及 `internal/s3api/chunked_signed_test.go` 在包内**另写一套** SigV4 与块签名链的端到端用例（合法多块往返、trailer 校验和、篡改块/trailer/断链、长度不符、无签名链）。但**没有真实客户端走过该路径，不得声称互操作已验证**。未签名流式上传（PutObject 与 UploadPart）已用 aws-cli 实测通过 |
 | **TLS 信任链已用本地 CA 验证，生产 CA 与轮换未验证** | 集成测试现场生成 ECDSA CA 与 leaf，客户端只信任该 CA（不再 `--no-verify-ssl`） | `test/integration/tls_test.go` 覆盖：信任链 S3 往返、未知 CA / 主机名不匹配 / TLS 1.1 / 明文访问的拒绝、证书私钥不匹配拒绝启动；`scripts/tls-smoke.sh` 用 aws-cli 经 `AWS_CA_BUNDLE` 完成读写与 Presigned 下载。**生产 CA、证书轮换与客户端证书（mTLS）未验证** |
 | **模糊测试每次为有界时长，集群/EC/并发路径未覆盖** | 25 个 fuzz 目标是纯解析函数与盘上状态解析；另有 handler 级 `FuzzServeHTTP` 走完整中间件链、路由、handler 与临时存储（关闭鉴权，输入规模护栏：体 ≤1 KiB、路径/查询串 ≤512 B、头块 ≤1 KiB），以及 `FuzzServeHTTPAuth`（现场用测试凭据签发 Presigned URL，再按输入做六种篡改） | 2026-11-25 原有 19 个纯解析目标约 1 259 万次、handler 级有界运行约 220 万次执行；后续新增 `FuzzParsePostPolicy` 20 s 约 156 万次、`FuzzServeHTTPAuth` 20 s 约 7–8 万次（后者因 fuzzer 反复最小化新覆盖输入而执行速率偏低）、`FuzzDecodeUploadState` 30 s 约 515 万次、`FuzzDecodeBucketMeta` 30 s 约 525 万次、`FuzzDecodeStoredCORSConfiguration` 30 s 约 532 万次。handler 级首次运行即发现并修复三处缺陷，修复后 90 s 约 299 万次无失败；鉴权 fuzz 首次运行暴露的是 fuzz 装配代码的 `#` fragment 缺陷，已修复且产品代码未改动（05 文档）。集群/EC、TLS 与并发状态机**未做 fuzz**；并发状态机改由 `internal/store/mpu_concurrency_test.go` 的确定性用例覆盖（分片同号覆盖、Complete/Abort 互斥、UploadPart/Abort 互斥、ListParts 与在途上传），有界时长不构成完备性证明 |
+| **CSI 并发同步的加速倍数未在边端硬件实测** | 目标边端设备（eMMC/SD/机械盘）尚不可用；单测只能证明并发确实发生、结果逐字节正确 | 未验证。并发上限 8 是保守默认，不是实测最优；**不得宣称首挂耗时改善倍数**，也不得据此放宽"大规模前缀首挂未验证"的结论 |
 
 ## 设计决策导致的限制
 
@@ -58,6 +59,7 @@
 | **`MaxBucketCount` 配置字段未生效** | 集群模式的桶数量上限需与删除、并发创建、元数据一致性一起设计，单独实现会产生不一致的软上限 | 当前不限制桶数量；配置该字段不会产生任何效果 |
 | **磁盘水位是节点级、且满盘归并为启发式** | 每个节点独立按本地 `statfs` 判定；协调者仅在存活副本 < W 且失败中含满盘时返回 507 | 各节点磁盘使用率差异大时，可能一部分节点先阻断；"满盘为主"的判定不等价于全集群容量耗尽 |
 | **真实磁盘跨越水位与 ENOSPC 未做 e2e** | 本机压测约束总写入 ≤ 512 MiB，无法安全填盘 | 水位阻断/滞回/fail-open 由注入 `DiskSpace` 读数的单测覆盖；**不得声称已在真实磁盘上验证** |
+| **CSI 缓存镜像清理只在重新发布时执行** | 同步只发生在 `NodePublishVolume`；已挂载的 bind mount 不会被后台改写 | 远端删除的对象在已挂载 Pod 中仍可见，直到 Pod 重建或卷重新发布；清理删除失败只记 WARN，不阻断挂载 |
 
 ## 分布式模式（v0.2.0）的已知限制
 
