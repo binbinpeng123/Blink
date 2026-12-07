@@ -50,6 +50,8 @@ type Syncer struct {
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 	Now        func() time.Time
+	// Concurrency 是同时进行的对象下载数；<=0 时使用 defaultSyncConcurrency。
+	Concurrency int
 }
 
 const (
@@ -58,6 +60,9 @@ const (
 	metaDirName  = ".meta"
 	flushEvery   = 64
 	flushEveryD  = 5 * time.Second
+	// defaultSyncConcurrency 限制单卷并发下载数。模型目录常由大量小分片组成，
+	// 串行下载会让首挂远超 kubelet 的 2 分钟调用超时；上限避免把边端磁盘打满。
+	defaultSyncConcurrency = 8
 )
 
 type manifestEntry struct {
@@ -136,6 +141,7 @@ func (s *Syncer) Sync(ctx context.Context, spec VolumeSpec) (string, SyncStats, 
 
 	token := ""
 	seenTokens := map[string]bool{}
+	seen := map[string]bool{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", stats, err
@@ -144,6 +150,7 @@ func (s *Syncer) Sync(ctx context.Context, spec VolumeSpec) (string, SyncStats, 
 		if err != nil {
 			return "", stats, err
 		}
+		var tasks []downloadTask
 		for _, obj := range page.Contents {
 			if strings.HasSuffix(obj.Key, "/") {
 				continue // 目录占位对象，目录由下载文件按需创建
@@ -152,29 +159,48 @@ func (s *Syncer) Sync(ctx context.Context, spec VolumeSpec) (string, SyncStats, 
 			if err != nil {
 				return "", stats, statusf(codeInvalidArgument, "对象 %q 路径不安全: %v", obj.Key, err)
 			}
+			seen[rel] = true
 			stats.Objects++
 			etag := normalizeETag(obj.ETag)
 			if man.hit(dir, rel, obj.Size, etag) {
 				stats.Skipped++
 				continue
 			}
-			if err := ctx.Err(); err != nil {
-				return "", stats, err
-			}
-			n, err := s.download(ctx, spec, dir, obj.Key, rel, obj.Size)
-			if err != nil {
-				return "", stats, err
-			}
-			stats.Downloaded++
-			stats.Bytes += n
-			man.Objects[rel] = manifestEntry{Size: obj.Size, ETag: etag}
-			dirty = true
-			if stats.Downloaded%flushEvery == 0 || s.now().Sub(lastFlush) >= flushEveryD {
-				if err := man.save(metaDir); err != nil {
-					return "", stats, statusf(codeResourceExhausted, "写入 manifest 失败: %v", err)
+			tasks = append(tasks, downloadTask{key: obj.Key, rel: rel, size: obj.Size, etag: etag})
+		}
+		if len(tasks) > 0 {
+			batchCtx, cancelBatch := context.WithCancel(ctx)
+			var firstErr error
+			for res := range s.downloadBatch(batchCtx, spec, dir, tasks) {
+				if res.err != nil {
+					// 任一对象失败即取消同批剩余下载；优先保留非取消类错误。
+					firstErr = preferSyncError(firstErr, res.err)
+					cancelBatch()
+					continue
 				}
-				dirty = false
-				lastFlush = s.now()
+				stats.Downloaded++
+				stats.Bytes += res.n
+				if firstErr != nil {
+					continue // 已失败，仅回收结果
+				}
+				man.Objects[res.task.rel] = manifestEntry{Size: res.task.size, ETag: res.task.etag}
+				dirty = true
+				if stats.Downloaded%flushEvery == 0 || s.now().Sub(lastFlush) >= flushEveryD {
+					if err := man.save(metaDir); err != nil {
+						firstErr = statusf(codeResourceExhausted, "写入 manifest 失败: %v", err)
+						cancelBatch()
+						continue
+					}
+					dirty = false
+					lastFlush = s.now()
+				}
+			}
+			cancelBatch()
+			if firstErr == nil && ctx.Err() != nil {
+				firstErr = ctx.Err()
+			}
+			if firstErr != nil {
+				return "", stats, firstErr
 			}
 		}
 		if !page.IsTruncated {
@@ -185,6 +211,11 @@ func (s *Syncer) Sync(ctx context.Context, spec VolumeSpec) (string, SyncStats, 
 		}
 		seenTokens[page.NextContinuationToken] = true
 		token = page.NextContinuationToken
+	}
+
+	// 列表完整成功后，缓存镜像与当前前缀对齐：删除远端已不存在的对象。
+	if s.pruneStale(dir, man, seen) {
+		dirty = true
 	}
 
 	if dirty {
@@ -208,6 +239,113 @@ func (s *Syncer) now() time.Time {
 		return s.Now()
 	}
 	return time.Now()
+}
+
+type downloadTask struct {
+	key  string
+	rel  string
+	size int64
+	etag string
+}
+
+type downloadResult struct {
+	task downloadTask
+	n    int64
+	err  error
+}
+
+func (s *Syncer) concurrency() int {
+	if s.Concurrency > 0 {
+		return s.Concurrency
+	}
+	return defaultSyncConcurrency
+}
+
+// downloadBatch 并发下载一组对象，结果按完成顺序返回。
+// 调用方必须读完全部结果；ctx 取消后未开始的任务被丢弃。
+func (s *Syncer) downloadBatch(ctx context.Context, spec VolumeSpec, dir string, tasks []downloadTask) <-chan downloadResult {
+	workers := s.concurrency()
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+	jobs := make(chan downloadTask)
+	results := make(chan downloadResult)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for t := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				n, err := s.download(ctx, spec, dir, t.key, t.rel, t.size)
+				results <- downloadResult{task: t, n: n, err: err}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for i := range tasks {
+			select {
+			case jobs <- tasks[i]:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	return results
+}
+
+// preferSyncError 在并发下载的多个错误中优先保留非取消类错误，
+// 避免第一个被取消的兄弟任务掩盖真实失败原因。
+func preferSyncError(cur, next error) error {
+	if cur == nil {
+		return next
+	}
+	if isContextError(cur) && !isContextError(next) {
+		return next
+	}
+	return cur
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// pruneStale 删除本轮列表中已不存在的缓存对象，使卷镜像与 S3 前缀一致。
+// 只在该轮列表完整成功后调用；删除失败只记日志，不阻断挂载。
+// 返回是否修改了 manifest。
+func (s *Syncer) pruneStale(dir string, man *manifestFile, seen map[string]bool) bool {
+	pruned := false
+	for rel := range man.Objects {
+		if seen[rel] {
+			continue
+		}
+		delete(man.Objects, rel)
+		pruned = true
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.Remove(path); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				s.log().Warn("csi_prune_failed", slog.String("path", rel), slog.String("error", err.Error()))
+			}
+			continue
+		}
+		// 回收因此变空的父目录，避免 Pod 看到已删除前缀的空目录。
+		for p := filepath.Dir(path); p != dir && strings.HasPrefix(p, dir+string(filepath.Separator)); p = filepath.Dir(p) {
+			if err := os.Remove(p); err != nil {
+				break
+			}
+		}
+	}
+	return pruned
 }
 
 func (s *Syncer) log() *slog.Logger {

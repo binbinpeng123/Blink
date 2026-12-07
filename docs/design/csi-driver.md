@@ -78,7 +78,8 @@ NodePublishVolume
   ├─ 校验 mount capability（block → INVALID_ARGUMENT）
   ├─ 计算 volumeKey = sha256(endpoint|bucket|prefix|accessKeyID)[:16]
   ├─ 取得进程内互斥 + <cacheDir>/.meta/<volumeKey>/.lock 文件锁
-  ├─ 增量同步（可被 ctx 取消；manifest 周期性落盘到 .meta/<volumeKey>/）
+  ├─ 增量同步（默认 8 路并发；可被 ctx 取消；manifest 周期性落盘到 .meta/<volumeKey>/）
+  ├─ 列表完整后清理远端已删除对象的缓存副本
   ├─ bind mount <cacheDir>/<volumeKey> → target，并 remount 只读
   └─ 返回 OK
 
@@ -114,6 +115,8 @@ NodeGetVolumeStats
 - **非 root 可读**：卷根与所有下级目录强制 `0755`、对象文件强制 `0644`，并以显式 `Chmod` 绕过进程 umask。Pod 使用任意 UID 均可遍历和读取；写权限不提供（挂载层只读）。
 - **原子性**：先写 `.tmp-*`，`fsync` 后 rename 到目标，再 `fsync` 目录；崩溃只会留下 `.tmp-*` 孤儿，不会被 manifest 引用。
 - **增量判定**：manifest 中 `size` 与 ETag 均一致才跳过；缺失或不一致则重新下载。manifest 每 64 个对象或 5 秒落盘一次，最后一次必须落盘。崩溃发生在落盘窗口内的对象会被重下，不影响正确性。
+- **并发下载**：同一卷内默认 8 路并发 GET（`Syncer.Concurrency` 可覆盖），避免大量小分片串行下载把首挂拖过 kubelet 的 2 分钟超时。任一对象失败会取消同批剩余下载；manifest 仍由主 goroutine 串行更新，失败前已完成的 64 个对象按周期落盘。并发度上限用于避免打满边端磁盘与链路，**加速倍数未在 eMMC/SD/机械盘实测**。
+- **镜像语义**：一轮列表完整成功后，缓存中不再出现在列表里的对象（远端已删除）连同其空父目录被清理，Pod 重新发布时看到的前缀与 S3 一致。列表中途失败不会触发清理。已挂载的 Pod 不会感知后续变更，直到下一次 `NodePublishVolume` 重新同步。
 - **路径安全**：对象 key 按 `/` 切分后，任一段为空、`.`、`..`，或以 `/` 开头，直接拒绝该对象并让整个挂载失败（`INVALID_ARGUMENT`），避免 key 穿越缓存根或挂载点。
 - **符号链接**：同步只创建普通文件与目录，不创建符号链接；下载后的目标路径不得是已存在的符号链接（`Lstat` 检查）。
 
@@ -150,7 +153,7 @@ kubectl create --dry-run=client -f deploy/k8s/csi/
 | 写回 S3 / FUSE / POSIX 语义 | 只读副本模型；写一致性、锁、元数据无法在首版保证 |
 | 快照、克隆、扩容 | 无 Controller，卷由前缀定义 |
 | 跨节点缓存共享 | 缓存为节点本地磁盘；每个节点独立同步 |
-| 对象变更实时同步 | 同步只发生在挂载调用期间；已挂载卷不会感知 S3 后续变更 |
+| 对象变更实时同步 | 同步只发生在挂载调用期间；已挂载卷不会感知 S3 后续变更。重新发布时会按最新列表镜像，删除远端已消失对象 |
 
 ## 验收状态（实现后回填，不得删除）
 
@@ -160,6 +163,8 @@ kubectl create --dry-run=client -f deploy/k8s/csi/
 | h2c gRPC over UDS 自建客户端往返 | 已通过（`grpc_test.go`） |
 | 同步器对真实 `internal/s3api` + `internal/store` 端到端 | 已通过（`syncer_test.go`，Presign LIST/GET） |
 | 增量跳过 / 中断续传 / 路径穿越 | 已通过（`TestSyncRedownloadsOnETagChange` / `TestSyncResumesAfterCancellation` / `TestSyncRejectsTraversalKey`） |
+| 多对象并发下载且内容正确 | 已通过（`TestSyncDownloadsConcurrently`，本机与 linux/amd64 特权容器；仅验证并发发生与结果正确，**边端硬件加速倍数未实测**） |
+| 远端删除后缓存镜像清理 | 已通过（`TestSyncPrunesObjectsRemovedUpstream`，本机与 linux/amd64 特权容器） |
 | `GOOS=linux go build ./...` 交叉编译 | 已通过（linux/amd64） |
 | CSI 清单客户端校验 | 已通过（`kubectl create --dry-run=client`，未创建对象） |
 | 特权容器内完整挂载链路（Docker `--privileged`，真实 Linux 内核） | 已通过：publish/republish/unpublish、只读 EROFS、mountinfo `ro`、stats、并发第二 target、同尺寸与尺寸变化更新、缓存自愈、特殊 key、幂等 |

@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/binbinpeng123/Blink/internal/authz"
 	"github.com/binbinpeng123/Blink/internal/s3api"
@@ -195,9 +197,10 @@ func TestSyncResumesAfterCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &Syncer{
-		CacheDir:   cacheDir,
-		Logger:     quietLogger(),
-		HTTPClient: &http.Client{Transport: &cancellingTransport{base: http.DefaultTransport, cancel: cancel, failAt: 2}},
+		CacheDir:    cacheDir,
+		Logger:      quietLogger(),
+		Concurrency: 1, // 保证取消发生在固定的第二个对象上
+		HTTPClient:  &http.Client{Transport: &cancellingTransport{base: http.DefaultTransport, cancel: cancel, failAt: 2}},
 	}
 	spec := testSpec(t, srv)
 	if _, _, err := s.Sync(ctx, spec); err == nil {
@@ -389,6 +392,108 @@ func TestMkdirAllReadable(t *testing.T) {
 
 	if err := mkdirAllReadable(base, filepath.Join(base, "..", "escape")); err == nil {
 		t.Fatal("应拒绝卷根之外的路径")
+	}
+}
+
+// parallelProbe 统计并发对象 GET 数，并阻塞到达到预期并发度或超时。
+type parallelProbe struct {
+	base    http.RoundTripper
+	limit   int
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	cur     int
+	max     int
+}
+
+func (p *parallelProbe) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.EqualFold(r.Method, http.MethodGet) || r.URL.Query().Get("list-type") != "" {
+		return p.base.RoundTrip(r)
+	}
+	p.mu.Lock()
+	p.cur++
+	if p.cur > p.max {
+		p.max = p.cur
+	}
+	if p.cur >= p.limit {
+		p.once.Do(func() { close(p.release) })
+	}
+	p.mu.Unlock()
+	select {
+	case <-p.release:
+	case <-time.After(2 * time.Second):
+	}
+	p.mu.Lock()
+	p.cur--
+	p.mu.Unlock()
+	return p.base.RoundTrip(r)
+}
+
+func (p *parallelProbe) peak() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.max
+}
+
+func TestSyncDownloadsConcurrently(t *testing.T) {
+	srv, st := newTestS3(t)
+	const objects = 16
+	for i := 0; i < objects; i++ {
+		putObject(t, st, "llama/"+strconv.Itoa(i)+".bin", strings.Repeat("x", i+1))
+	}
+	probe := &parallelProbe{base: http.DefaultTransport, limit: defaultSyncConcurrency, release: make(chan struct{})}
+	s := &Syncer{CacheDir: t.TempDir(), Logger: quietLogger(), HTTPClient: &http.Client{Transport: probe}}
+
+	dir, stats, err := s.Sync(context.Background(), testSpec(t, srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Downloaded != objects {
+		t.Fatalf("stats = %+v", stats)
+	}
+	// 并发下载必须真的重叠，且不超过上限。
+	if got := probe.peak(); got < 2 || got > defaultSyncConcurrency {
+		t.Fatalf("峰值并发 = %d，期望 [2,%d]", got, defaultSyncConcurrency)
+	}
+	for i := 0; i < objects; i++ {
+		p := filepath.Join(dir, strconv.Itoa(i)+".bin")
+		if got := readFile(t, p); got != strings.Repeat("x", i+1) {
+			t.Errorf("%s 内容长度 = %d", p, len(got))
+		}
+	}
+}
+
+func TestSyncPrunesObjectsRemovedUpstream(t *testing.T) {
+	srv, st := newTestS3(t)
+	putObject(t, st, "llama/keep.txt", "keep")
+	putObject(t, st, "llama/gone/deep.bin", "gone")
+
+	s := &Syncer{CacheDir: t.TempDir(), Logger: quietLogger()}
+	spec := testSpec(t, srv)
+	dir, _, err := s.Sync(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteObject("models", "llama/gone/deep.bin"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, stats, err := s.Sync(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Objects != 1 || stats.Skipped != 1 || stats.Downloaded != 0 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "gone")); !os.IsNotExist(err) {
+		t.Errorf("已删除对象的文件或空目录仍在: err=%v", err)
+	}
+	man := s.loadManifest(metaDirFor(s.CacheDir, spec))
+	if _, ok := man.Objects["gone/deep.bin"]; ok {
+		t.Error("manifest 仍保留已删除对象")
+	}
+	if _, ok := man.Objects["keep.txt"]; !ok {
+		t.Error("manifest 丢失仍存在的对象")
 	}
 }
 

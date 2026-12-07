@@ -2,7 +2,10 @@
 
 package csi
 
-import "testing"
+import (
+	"syscall"
+	"testing"
+)
 
 // CSI 规范：volume_path 不存在或不是挂载点时返回 NOT_FOUND，
 // 不能对任意路径 statfs 成功。
@@ -17,10 +20,16 @@ func TestLinuxMounterStatsRejectsUnmountedPath(t *testing.T) {
 }
 
 func TestLinuxMounterStatsReadsMount(t *testing.T) {
-	// /proc 在 Linux 上必为挂载点，用于覆盖成功分支。
-	total, used, available, err := (LinuxMounter{}).Stats("/proc")
+	// /proc 是 procfs，statfs 的 blocks 为 0，不能用于成功分支；
+	// 挂一个 tmpfs 才能得到非零容量。无 mount 权限时跳过。
+	dir := t.TempDir()
+	if err := syscall.Mount("tmpfs", dir, "tmpfs", 0, ""); err != nil {
+		t.Skipf("无法挂载 tmpfs: %v", err)
+	}
+	defer func() { _ = syscall.Unmount(dir, syscall.MNT_DETACH) }()
+	total, used, available, err := (LinuxMounter{}).Stats(dir)
 	if err != nil {
-		t.Skipf("无法对 /proc statfs: %v", err)
+		t.Fatalf("stats: %v", err)
 	}
 	if total == 0 || used > total || available > total {
 		t.Fatalf("stats 异常: total=%d used=%d available=%d", total, used, available)
